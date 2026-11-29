@@ -662,8 +662,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
 
         return app
 
-    def _setup_vllm_server(self) -> "tuple[threading.Thread, str, uvicorn.Server]":
-        import threading
+    def _setup_vllm_server(self) -> "tuple[asyncio.Task, str, uvicorn.Server]":
         from logging import Filter as LoggingFilter
         from logging import LogRecord, getLogger
 
@@ -723,17 +722,9 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
         if reserved_sock is not None:
             # Use server.serve(sockets=) to hand the pre-bound listening socket
             # directly to uvicorn's asyncio server. No close-and-rebind needed.
-            import asyncio
-
-            def _run_with_socket():
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(server.serve(sockets=[reserved_sock]))
-
-            thread = threading.Thread(target=_run_with_socket, daemon=True)
+            thread = asyncio.create_task(server.serve(sockets=[reserved_sock]))
         else:
-            thread = threading.Thread(target=server.run, daemon=True)
-        thread.start()
+            thread = asyncio.create_task(server.serve())
 
         return thread, base_url, server
 
@@ -1186,15 +1177,12 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             torch.cuda.empty_cache()
 
             if self.server_thread is not None:
-                from threading import Thread
-
                 from uvicorn import Server
 
                 self.http_server: Server
-                self.server_thread: Thread
 
                 self.http_server.should_exit = True
-                self.server_thread.join()
+                await self.server_thread
 
             return True
         except Exception as e:
