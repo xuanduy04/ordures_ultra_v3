@@ -2,6 +2,7 @@
 
 import json
 import logging
+import warnings
 from typing import Any, Dict, cast
 
 import torch
@@ -15,7 +16,7 @@ from nemo_rl.data.interfaces import (
     TaskDataSpec,
     VLMMessageLogType,
 )
-from nemo_rl.data.llm_message_utils import get_formatted_message_log
+from nemo_rl.data.llm_message_utils import get_formatted_message_log, get_images_from_message
 
 TokenizerType = PreTrainedTokenizerBase
 
@@ -143,6 +144,114 @@ def sft_processor(
     return output
 
 
+def _get_formatted_message_log_from_full_render(
+    message_log: LLMMessageLogType, tokenizer: TokenizerType, task_data_spec: TaskDataSpec
+) -> LLMMessageLogType:
+    """Format and tokenize a text-only conversation by slicing one chat-template render of the whole conversation.
+
+    `get_formatted_message_log` takes each message's text from the difference between the renders of successive prefixes
+    of the conversation. Some chat templates render an earlier message differently once later messages exist, e.g. they
+    drop the reasoning of assistant turns that precede the last user turn, or only close a tool turn after the last of
+    several consecutive tool responses. The prefix renders then disagree with each other and those differences duplicate
+    or drop text. Here the whole conversation is rendered once and every message gets a consecutive slice of that
+    render, so the concatenated token ids always follow the chat template's rendering of the whole conversation.
+
+    A message's slice ends where the render of the conversation up to and including that message is a prefix of the full
+    render; otherwise the message's text is carried into the next message's slice. The last message's slice always
+    starts exactly where the render of all the preceding messages ends, so a loss mask on the last message never covers
+    any of the preceding messages.
+
+    As `get_formatted_message_log` does with its default arguments, the task prompt is applied to the first user
+    message, a BOS token is prepended unless the render already starts with one, and an EOS token is appended to the
+    last message unless it already ends with one.
+
+    Args:
+        message_log: List of text-only message dicts with 'role' and 'content' keys.
+        tokenizer: Tokenizer for converting text to token IDs.
+        task_data_spec: Task spec for this dataset.
+
+    Returns:
+        The message log with updated 'token_ids' and 'content' fields.
+
+    Raises:
+        ValueError: If a message contains images, or if the render of all the messages before the last one is not a
+            prefix of the render of the whole conversation.
+    """
+    for message in message_log:
+        if len(get_images_from_message(message)) > 0:
+            raise ValueError("Only text messages are supported when slicing the render of the whole conversation.")
+
+    messages: list[dict[str, Any]] = list(message_log)
+    prompt = task_data_spec.prompt
+    if prompt:
+        # same formatting as get_formatted_message_log: the first user message (or the first message if there is no
+        # user message) gets the task prompt, without modifying the caller's message dicts
+        first_user_msg_id = 0
+        for i, message in enumerate(messages):
+            if message["role"] == "user":
+                first_user_msg_id = i
+                break
+        first_user_content = messages[first_user_msg_id]["content"]
+        if isinstance(first_user_content, str):
+            formatted_content: Any = prompt.format(first_user_content)
+        else:
+            formatted_content = []
+            for item in first_user_content:
+                formatted_content.append(
+                    {**item, "text": prompt.format(item["text"])} if item["type"] == "text" else item
+                )
+        messages[first_user_msg_id] = {"role": "user", "content": formatted_content}
+
+    template_kwargs: dict[str, Any] = {"add_generation_prompt": False, "tokenize": False, "add_special_tokens": False}
+    full_render = cast(str, tokenizer.apply_chat_template(messages, **template_kwargs))
+
+    chunks: list[str] = []
+    chunk_start = 0
+    for i in range(len(messages)):
+        if i == len(messages) - 1:
+            chunk_end = len(full_render)
+        else:
+            prefix_render = cast(str, tokenizer.apply_chat_template(messages[: i + 1], **template_kwargs))
+            if full_render.startswith(prefix_render) and len(prefix_render) >= chunk_start:
+                chunk_end = len(prefix_render)
+            elif i == len(messages) - 2:
+                raise ValueError(
+                    "The chat template renders the messages before the last one differently once the last message is "
+                    "added, so the tokens of the last message cannot be separated from the preceding messages."
+                )
+            else:
+                # this message is rendered differently once later messages exist, its text goes to the next slice
+                chunk_end = chunk_start
+        chunks.append(full_render[chunk_start:chunk_end])
+        chunk_start = chunk_end
+
+    if tokenizer.bos_token is None:
+        warnings.warn("The tokenizer does not have a BOS token. Skipping BOS token addition.")
+    elif not full_render.startswith(tokenizer.bos_token):
+        chunks[0] = tokenizer.bos_token + chunks[0]
+    if tokenizer.eos_token is None:
+        warnings.warn("The tokenizer does not have an EOS token. Skipping EOS token addition.")
+    elif not chunks[-1].rstrip("\n").endswith(tokenizer.eos_token):
+        chunks[-1] += tokenizer.eos_token
+
+    new_message_log: LLMMessageLogType = []
+    for message, chunk in zip(messages, chunks):
+        new_message = dict(message)
+        token_ids = tokenizer(text=chunk, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
+        # an empty chunk tokenizes to a float tensor, which breaks the dtype check when the messages are concatenated
+        new_message["token_ids"] = token_ids.to(torch.int64)
+        content = message["content"] if "content" in message else None
+        if isinstance(content, list) and len(content) > 0:
+            new_message["content"] = [
+                {"type": "text", "text": chunk} if item["type"] == "text" else item for item in content
+            ]
+        else:
+            new_message["content"] = chunk
+        new_message_log.append(new_message)
+
+    return new_message_log
+
+
 def preference_preprocessor(
     datum_dict: dict[str, Any], task_data_spec: TaskDataSpec, tokenizer, max_seq_length: int, idx: int
 ) -> PreferenceDatumSpec:
@@ -216,8 +325,9 @@ def preference_preprocessor(
     messages_chosen = datum_dict["context"] + chosen_completion["completion"]
     messages_rejected = datum_dict["context"] + rejected_completion["completion"]
 
-    message_log_chosen = get_formatted_message_log(messages_chosen, tokenizer, task_data_spec)
-    message_log_rejected = get_formatted_message_log(messages_rejected, tokenizer, task_data_spec)
+    # slice a single render of each whole conversation, so multi-turn contexts follow the chat template exactly
+    message_log_chosen = _get_formatted_message_log_from_full_render(messages_chosen, tokenizer, task_data_spec)
+    message_log_rejected = _get_formatted_message_log_from_full_render(messages_rejected, tokenizer, task_data_spec)
 
     length_chosen = sum(len(m["token_ids"]) for m in message_log_chosen)
     length_rejected = sum(len(m["token_ids"]) for m in message_log_rejected)
