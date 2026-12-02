@@ -7,8 +7,6 @@ This module provides different advantage estimation strategies:
 - OPDAdvantageEstimator: On-Policy Distillation (MOPD) token-level distillation advantages
 - JamesSteinAdvantageEstimator: JSPO, RLOO baseline shrunk toward the leave-one-prompt-out batch mean
 - KalmanFilterAdvantageEstimator: KRPO, GRPO with the group mean and std replaced by a per-prompt Kalman filter
-- ReinforceWithMovingAverageBaselineAdvantageEstimator: REINFORCE with the moving average of all past rewards as
-  baseline
 - TMNAdvantageEstimator: TMN, prompt-centered rewards divided by a per-environment scale, with optional difficulty
   reweighting (TMN-Reweight)
 - TANAdvantageEstimator: TAN, GRPO advantages standardized per environment over their valid tokens
@@ -18,7 +16,6 @@ Reference papers:
 - MOPD: https://arxiv.org/abs/2601.02780
 - JSPO: https://arxiv.org/abs/2511.03710
 - KRPO: https://arxiv.org/abs/2505.07527
-- REINFORCE w/ moving average baseline: https://aclanthology.org/2024.acl-long.662
 - TMN: https://arxiv.org/abs/2605.19577
 - TAN: https://arxiv.org/abs/2510.04206
 """
@@ -35,9 +32,6 @@ from nemo_rl.algorithms.advantage_estimator.jspo import JamesSteinAdvantageEstim
 from nemo_rl.algorithms.advantage_estimator.krpo import KalmanFilterAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.opd import OPDAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.reinforce import ReinforcePlusPlusAdvantageEstimator
-from nemo_rl.algorithms.advantage_estimator.reinforce_with_moving_average_baseline import (
-    ReinforceWithMovingAverageBaselineAdvantageEstimator,
-)
 from nemo_rl.algorithms.advantage_estimator.tan import TANAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.tmn import TMNAdvantageEstimator
 
@@ -74,7 +68,6 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "james_stein": JamesSteinAdvantageEstimator,
     "krpo": KalmanFilterAdvantageEstimator,
     "kalman_filter": KalmanFilterAdvantageEstimator,
-    "reinforce_with_moving_average_baseline": ReinforceWithMovingAverageBaselineAdvantageEstimator,
     "tmn": TMNAdvantageEstimator,
     "tan": TANAdvantageEstimator,
     # "opd": OPDAdvantageEstimator,  # OPD is removed from this dict due to it requiring unique configurations
