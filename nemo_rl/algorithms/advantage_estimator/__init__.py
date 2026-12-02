@@ -12,6 +12,8 @@ This module provides different advantage estimation strategies:
 - TANAdvantageEstimator: TAN, GRPO advantages standardized per environment over their valid tokens
 - EmpiricalBayesAdvantageEstimator: EBPO, group mean baseline shrunk toward the training-history mean reward, then
   standardized over the batch, with an optional per-environment prior (EBPO-topic)
+- RoleConditionedAdvantageEstimator: RAE, REINFORCE with the exponential moving average of the past rewards of the same
+  game and role as baseline
 Reference papers:
 - ProRLv2: https://developer.nvidia.com/blog/scaling-llm-reinforcement-learning-with-prolonged-training-using-prorl-v2/
 - REINFORCE++: https://arxiv.org/abs/2501.03262
@@ -21,6 +23,7 @@ Reference papers:
 - TMN: https://arxiv.org/abs/2605.19577
 - TAN: https://arxiv.org/abs/2510.04206
 - EBPO: https://arxiv.org/abs/2602.05165
+- RAE (SPIRAL): https://arxiv.org/abs/2506.24119
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from nemo_rl.algorithms.advantage_estimator.grpo import GRPOAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.jspo import JamesSteinAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.krpo import KalmanFilterAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.opd import OPDAdvantageEstimator
+from nemo_rl.algorithms.advantage_estimator.rae import RoleConditionedAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.reinforce import ReinforcePlusPlusAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.tan import TANAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.tmn import TMNAdvantageEstimator
@@ -76,6 +80,7 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "tan": TANAdvantageEstimator,
     "ebpo": EmpiricalBayesAdvantageEstimator,
     "empirical_bayes": EmpiricalBayesAdvantageEstimator,
+    "rae": RoleConditionedAdvantageEstimator,
     # "opd": OPDAdvantageEstimator,  # OPD is removed from this dict due to it requiring unique configurations
 }
 
