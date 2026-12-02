@@ -10,6 +10,8 @@ This module provides different advantage estimation strategies:
 - TMNAdvantageEstimator: TMN, prompt-centered rewards divided by a per-environment scale, with optional difficulty
   reweighting (TMN-Reweight)
 - TANAdvantageEstimator: TAN, GRPO advantages standardized per environment over their valid tokens
+- EmpiricalBayesAdvantageEstimator: EBPO, group mean baseline shrunk toward the training-history mean reward, then
+  standardized over the batch, with an optional per-environment prior (EBPO-topic)
 Reference papers:
 - ProRLv2: https://developer.nvidia.com/blog/scaling-llm-reinforcement-learning-with-prolonged-training-using-prorl-v2/
 - REINFORCE++: https://arxiv.org/abs/2501.03262
@@ -18,6 +20,7 @@ Reference papers:
 - KRPO: https://arxiv.org/abs/2505.07527
 - TMN: https://arxiv.org/abs/2605.19577
 - TAN: https://arxiv.org/abs/2510.04206
+- EBPO: https://arxiv.org/abs/2602.05165
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import warnings
 from typing import Any, Mapping, NotRequired, TypedDict
 
 from nemo_rl.algorithms.advantage_estimator.base import BaseAdvantageEstimator
+from nemo_rl.algorithms.advantage_estimator.ebpo import EmpiricalBayesAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.grpo import GRPOAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.jspo import JamesSteinAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.krpo import KalmanFilterAdvantageEstimator
@@ -70,6 +74,8 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "kalman_filter": KalmanFilterAdvantageEstimator,
     "tmn": TMNAdvantageEstimator,
     "tan": TANAdvantageEstimator,
+    "ebpo": EmpiricalBayesAdvantageEstimator,
+    "empirical_bayes": EmpiricalBayesAdvantageEstimator,
     # "opd": OPDAdvantageEstimator,  # OPD is removed from this dict due to it requiring unique configurations
 }
 
