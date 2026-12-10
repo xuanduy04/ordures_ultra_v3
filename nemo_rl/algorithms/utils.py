@@ -1,5 +1,4 @@
 import math
-import os
 import random
 import warnings
 from functools import partial, wraps
@@ -69,10 +68,12 @@ def calculate_baseline_and_std_per_prompt(
     The same baseline is calculated for each prompt. Samples set to 0 in 'valid_mask' are not included in the baseline
     calculation.
 
-    prompts:    tensor (b, s)     Tensor of prompts the model used. May be on any device rewards:    tensor (b,)
-    Float-valued rewards. May be on any device valid_mask: tensor (b,)       Vector of 0/1, where 0 is to ignore and 1
-    is to keep leave_one_out_baseline: bool  Compute an unbiased baseline by leaving out the sample that
-                                  the baseline is for (from RLOO https://arxiv.org/abs/2402.14740)
+    Args:
+        prompts: Tensor (b, s) of prompts the model used. May be on any device.
+        rewards: Tensor (b,) of float-valued rewards. May be on any device.
+        valid_mask: Vector (b,) of 0/1, where 0 is to ignore and 1 is to keep.
+        leave_one_out_baseline: Compute an unbiased baseline by leaving out the sample that the baseline is for
+            (from RLOO https://arxiv.org/abs/2402.14740).
 
     Returns:
         tensor (b,), tensor (b,) of baselines and std on the same device as 'rewards'
@@ -127,13 +128,14 @@ def calculate_batch_level_baseline(
 ) -> torch.Tensor:
     """Function to compute a single baseline for the whole batch.
 
-    Unlike calculate_baseline_and_std_per_prompt, this function ignores prompt identity and pools every valid (prompt,
-    response) pair in the batch. This is useful for single-rollout settings where a per-prompt baseline is undefined.
+    Unlike `calculate_baseline_and_std_per_prompt`, this function ignores prompt identity and pools every valid (prompt,
+    response) pair in the batch.
 
-    rewards:    tensor (b,)       Float-valued rewards. May be on any device valid_mask: tensor (b,)       Vector of
-    0/1, where 0 is to ignore and 1 is to keep leave_one_out_baseline: bool  Compute an unbiased baseline by leaving out
-    the sample that the
-                                  baseline is for (like RLOO https://arxiv.org/abs/2402.14740)
+    Args:
+        rewards: Tensor (b,) of float-valued rewards. May be on any device.
+        valid_mask: Vector (b,) of 0/1, where 0 is to ignore and 1 is to keep.
+        leave_one_out_baseline: Compute an unbiased baseline by leaving out the sample that the baseline is for
+            (like RLOO - https://arxiv.org/abs/2402.14740).
 
     Returns:
         tensor (b,) of baselines on the same device as 'rewards'

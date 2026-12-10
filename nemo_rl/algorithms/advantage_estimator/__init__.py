@@ -7,9 +7,6 @@ This module provides different advantage estimation strategies:
 - OPDAdvantageEstimator: On-Policy Distillation (MOPD) token-level distillation advantages
 - JamesSteinAdvantageEstimator: JSPO, RLOO baseline shrunk toward the leave-one-prompt-out batch mean
 - KalmanFilterAdvantageEstimator: KRPO, GRPO with the group mean and std replaced by a per-prompt Kalman filter
-- TMNAdvantageEstimator: TMN, prompt-centered rewards divided by a per-environment scale, with optional difficulty
-  reweighting (TMN-Reweight)
-- TANAdvantageEstimator: TAN, GRPO advantages standardized per environment over their valid tokens
 - EmpiricalBayesAdvantageEstimator: EBPO, group mean baseline shrunk toward the training-history mean reward, then
   standardized over the batch, with an optional per-environment prior (EBPO-topic)
 - RoleConditionedAdvantageEstimator: RAE, REINFORCE with the exponential moving average of the past rewards of the same
@@ -20,8 +17,6 @@ Reference papers:
 - MOPD: https://arxiv.org/abs/2601.02780
 - JSPO: https://arxiv.org/abs/2511.03710
 - KRPO: https://arxiv.org/abs/2505.07527
-- TMN: https://arxiv.org/abs/2605.19577
-- TAN: https://arxiv.org/abs/2510.04206
 - EBPO: https://arxiv.org/abs/2602.05165
 - RAE (SPIRAL): https://arxiv.org/abs/2506.24119
 """
@@ -40,8 +35,6 @@ from nemo_rl.algorithms.advantage_estimator.krpo import KalmanFilterAdvantageEst
 from nemo_rl.algorithms.advantage_estimator.opd import OPDAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.rae import RoleConditionedAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.reinforce import ReinforcePlusPlusAdvantageEstimator
-from nemo_rl.algorithms.advantage_estimator.tan import TANAdvantageEstimator
-from nemo_rl.algorithms.advantage_estimator.tmn import TMNAdvantageEstimator
 
 
 class AdvantageEstimatorConfig(TypedDict):
@@ -76,8 +69,6 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "james_stein": JamesSteinAdvantageEstimator,
     "krpo": KalmanFilterAdvantageEstimator,
     "kalman_filter": KalmanFilterAdvantageEstimator,
-    "tmn": TMNAdvantageEstimator,
-    "tan": TANAdvantageEstimator,
     "ebpo": EmpiricalBayesAdvantageEstimator,
     "empirical_bayes": EmpiricalBayesAdvantageEstimator,
     "rae": RoleConditionedAdvantageEstimator,

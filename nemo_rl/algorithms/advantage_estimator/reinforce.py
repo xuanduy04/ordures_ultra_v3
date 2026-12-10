@@ -35,7 +35,7 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
         
         # Normalization
         self.normalize_rewards = estimator_config.get("normalize_rewards", True)
-        
+
         # Per-environment
         self.per_environment = estimator_config.get("per_environment", False)
 
@@ -45,18 +45,19 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
         self.kl_type = loss_config["reference_policy_kl_type"]
 
         # Name
-        if not self.normalize_rewards:
-            self.name = "REINFORCE (plain)"
         if self.minus_baseline:
             baseline_level_str = (
-                ('env-level' if self.per_environment else 'batch-level')
-                if self.batch_level_baseline else 'prompt-level'
+                ("env-level" if self.per_environment else "batch-level")
+                if self.batch_level_baseline
+                else "prompt-level"
             )
             self.name += f" w/ {baseline_level_str} baseline"
             if self.use_leave_one_out_baseline:
-                self.name += " (LOO baseline)"
-        if self.per_environment and self.normalize_rewards:
-            self.name += " (per-environment std normalization)"
+                self.name += ", 'leave-one-out'-style"
+        if not self.normalize_rewards:
+            self.name += " (no normalization)"
+        elif self.per_environment:
+            self.name += " (per-env normalization)"
 
     def compute_advantage(
         self, prompt_ids, rewards, mask, logprobs_policy=None, logprobs_reference=None, agent_refs=None, **kwargs
@@ -82,7 +83,16 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
             if self.batch_level_baseline:
                 if self.per_environment:
                     # env-level baseline
-                    raise NotImplementedError("Environment-level baseline not implemented")
+                    if agent_refs is None:
+                        raise ValueError("REINFORCE++'s env-level baseline requires `agent_refs`")
+
+                    env_names = [agent_ref["name"] for agent_ref in agent_refs]
+                    baseline = torch.empty_like(rewards)
+                    for env_name in set(env_names):
+                        in_env = torch.tensor([name == env_name for name in env_names], device=rewards.device)
+                        baseline[in_env] = calculate_batch_level_baseline(
+                            rewards, in_env, leave_one_out_baseline=self.use_leave_one_out_baseline
+                        )[in_env]
                 else:
                     # batch-level baseline
                     baseline = calculate_batch_level_baseline(
@@ -108,10 +118,11 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
             adv = adv - self.kl_coef * kl
 
         if not self.normalize_rewards:
+            # No normalization
             return adv * mask
 
         if self.per_environment:
-            # normalization across the 'environment'
+            # Normalization across the 'environment'
             if agent_refs is None:
                 raise ValueError("REINFORCE++'s per-environment std normalization requires `agent_refs`")
 
@@ -129,7 +140,7 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
 
             return adv.masked_fill((num_tokens == 0)[env_ids].unsqueeze(-1), 0.0)
         else:
-            # global normalization across the batch
+            # Normalization across the batch
             adv_mean = (adv * mask).sum() / mask.sum()
             adv_var = ((adv - adv_mean).pow(2) * mask).sum() / mask.sum()
             adv_rstd = adv_var.clamp(min=1e-8).rsqrt()
