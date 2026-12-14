@@ -1016,7 +1016,7 @@ class AsyncTrajectoryCollector:
 
             elapsed = time.time() - start_time
             print(f"⏳ Waiting for {pending_count} pending generation threads... ({elapsed:.1f}s elapsed)")
-            time.sleep(0.5)
+            time.sleep(5.0)
 
     def get_dataloader_state(self) -> dict:
         """Get the current dataloader state for checkpointing."""
