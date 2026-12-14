@@ -124,7 +124,7 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
         if self.per_environment:
             # Normalization across the 'environment'
             if agent_refs is None:
-                raise ValueError("REINFORCE++'s per-environment std normalization requires `agent_refs`")
+                raise ValueError("REINFORCE++'s per-env normalization requires `agent_refs`")
 
             env_of_name = {}
             env_ids = torch.tensor(
