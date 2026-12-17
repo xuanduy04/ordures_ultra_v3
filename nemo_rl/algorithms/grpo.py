@@ -1,8 +1,10 @@
+import faulthandler
 import gc
 import json
 import os
 import time
 import warnings
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -1251,6 +1253,11 @@ def compute_and_apply_seq_logprob_error_masking(
 # Training & Validation
 # ===============================================================================
 
+# Async GRPO prints a stall report every this many consecutive replay buffer waits (one wait is 16.7 s)
+ASYNC_STALL_REPORT_EVERY_N_WAITS = 10
+# Async GRPO dumps the driver's stacks when one training-loop iteration that is not a replay buffer wait takes this long
+ASYNC_STEP_STACK_DUMP_TIMEOUT_S = 3600
+
 
 def async_grpo_train(
     policy: ColocatablePolicyInterface,
@@ -1529,6 +1536,9 @@ def async_grpo_train(
                 f"Increase data.train.max_num_epochs or use a larger dataset."
             )
 
+        # Fail fast when the collector can no longer produce the trajectories this step waits for
+        ray.get(trajectory_collector.check_health.remote())
+
         wait_iterations += 1
         time.sleep(16.7)
 
@@ -1540,9 +1550,18 @@ def async_grpo_train(
     if hasattr(policy_generation, "snapshot_step_metrics"):
         policy_generation.snapshot_step_metrics()
 
+    # Stall report state: consecutive replay buffer waits, and when the previous step finished
+    num_consecutive_buffer_waits = 0
+    last_step_end_time = time.perf_counter()
+
     # Main training loop
     try:
         while step < master_config["grpo"]["max_num_steps"]:
+            # Dump the driver's stacks if one iteration that is not a replay buffer wait blocks for too long (e.g. in
+            # refit or checkpointing). A replay buffer wait loops back here, which re-arms the timer.
+            faulthandler.dump_traceback_later(ASYNC_STEP_STACK_DUMP_TIMEOUT_S, repeat=True)
+            # Fail fast when the collector can no longer produce the trajectories this step waits for
+            ray.get(trajectory_collector.check_health.remote())
             print(f"\n{'=' * 25} Step {step + 1}/{master_config['grpo']['max_num_steps']} {'=' * 25}")
             maybe_gpu_profile_step(policy, step + 1)
             if policy != policy_generation:
@@ -1607,6 +1626,9 @@ def async_grpo_train(
                                     f"p95={diag['turns_per_sample_in_buffer']['p95']:.1f} "
                                     "(high = many turns per trajectory)"
                                 )
+                        buffer_groups_per_target = dict(
+                            sorted(Counter(cast(dict, buffer_debug)["target_weight_versions"]).items())
+                        )
                         del buffer_debug
                         collector_status = ray.get(trajectory_collector.get_status.remote())
                         if (
@@ -1621,10 +1643,27 @@ def async_grpo_train(
                                 f"Increase data.train.max_num_epochs (currently 1) or use a larger dataset."
                             )
 
+                        # Periodically report what the wait is on, so that a stall shows which target is short and why
+                        num_consecutive_buffer_waits += 1
+                        if num_consecutive_buffer_waits % ASYNC_STALL_REPORT_EVERY_N_WAITS == 0:
+                            last_consumed_target = ray.get(
+                                replay_buffer.get_last_target_weight_already_generated.remote()
+                            )
+                            print(
+                                f"🩺 Stall report: training step {step} has waited "
+                                f"{(time.perf_counter() - last_step_end_time) / 60:.1f} min since the previous step "
+                                f"for {num_prompt_groups_needed} prompt groups of target {weight_version}\n"
+                                f"   replay buffer: prompt groups per target {buffer_groups_per_target}, "
+                                f"last consumed target {last_consumed_target}\n"
+                                f"   collector: {collector_status}",
+                                flush=True,
+                            )
+
                         with timer.time("idle/buffer_starvation"):
                             time.sleep(16.7)
                         continue
 
+                    num_consecutive_buffer_waits = 0
                     # Extract trajectories and metadata from sample result
                     trajectories = sample_result["trajectories"]
                     avg_trajectory_age = sample_result["avg_trajectory_age"]
@@ -2324,6 +2363,7 @@ def async_grpo_train(
 
             timer.reset()
             step += 1
+            last_step_end_time = time.perf_counter()
             if should_save_by_timeout:
                 checkpointer.shutdown()
                 print("Timeout has been reached, stopping training early", flush=True)
@@ -2342,6 +2382,7 @@ def async_grpo_train(
         raise
 
     finally:
+        faulthandler.cancel_dump_traceback_later()
         try:
             checkpointer.shutdown()
         except Exception as e:

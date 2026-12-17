@@ -89,7 +89,11 @@ def _resolve_group_files(input_dir: Path) -> list[tuple[str, list[Path]]]:
     for directory in sorted(input_dir.iterdir()):
         if not directory.is_dir():
             continue
-        files = [path for path in sorted(directory.rglob("*.jsonl")) if path.is_file() and path.stat().st_size]
+        files = [
+            path
+            for path in sorted(directory.rglob("*.jsonl"))
+            if path.is_file() and path.stat().st_size and ".ipynb_checkpoints" not in path.parts
+        ]
         if files:
             groups.append((directory.name, files))
     if not groups:

@@ -123,6 +123,51 @@ def calculate_baseline_and_std_per_prompt(
     return baseline, std
 
 
+def calculate_trivial_comparison_mask(
+    prompts: torch.Tensor, rewards: torch.Tensor, valid_mask: torch.Tensor, leave_one_out_baseline: bool = True
+) -> torch.Tensor:
+    """Flag the samples whose baseline comparison set holds a single reward value.
+
+    A sample is compared against the valid rewards of its prompt (all but itself with ``leave_one_out_baseline``),
+    grouped as in `calculate_baseline_and_std_per_prompt`. When those rewards are all equal, the std computed for the
+    sample is float32 rounding noise instead of 0, and normalizing by it creates explosive advantages. Samples of a
+    prompt with at most one valid response are flagged too. Ported from NeMo-RL v0.8.0.
+
+    Args:
+        prompts: Tensor (b, s) of prompts the model used. May be on any device.
+        rewards: Tensor (b,) of float-valued rewards. May be on any device.
+        valid_mask: Vector (b,) of 0/1, where 0 is to ignore and 1 is to keep.
+        leave_one_out_baseline: Leave the sample out of its own comparison set (RLOO), as the baseline does.
+
+    Returns:
+        Boolean tensor (b,) on the same device as 'rewards', True where the comparison set is trivial.
+    """
+    unique_prompts = torch.unique(prompts, dim=0)
+
+    is_trivial = torch.ones_like(rewards, dtype=torch.bool)
+    device_ordinal = rewards.get_device()
+    if device_ordinal == -1:
+        reward_device = torch.device("cpu")
+    else:
+        reward_device = torch.device(f"cuda:{device_ordinal}")
+
+    for i in range(len(unique_prompts)):
+        is_matching_prompt = (prompts == unique_prompts[i]).all(1)
+        prompt_idx = torch.arange(len(prompts), device=reward_device)[is_matching_prompt]
+        if valid_mask[prompt_idx].sum() <= 1:
+            continue
+
+        comparison_mask = valid_mask[prompt_idx].bool().unsqueeze(0).expand(len(prompt_idx), -1)
+        if leave_one_out_baseline:
+            comparison_mask = comparison_mask & ~torch.eye(len(prompt_idx), dtype=torch.bool, device=reward_device)
+        comparison_rewards = rewards[prompt_idx].unsqueeze(0).expand(len(prompt_idx), -1)
+        comparison_min = comparison_rewards.masked_fill(~comparison_mask, torch.inf).amin(dim=1)
+        comparison_max = comparison_rewards.masked_fill(~comparison_mask, -torch.inf).amax(dim=1)
+        is_trivial[prompt_idx] = comparison_min == comparison_max
+
+    return is_trivial
+
+
 def calculate_batch_level_baseline(
     rewards: torch.Tensor, valid_mask: torch.Tensor, leave_one_out_baseline: bool = True
 ) -> torch.Tensor:
@@ -499,15 +544,23 @@ def print_performance_metrics(
     policy_and_reference_logprobs_time = timing_metrics["policy_and_reference_logprobs"]
     policy_training_time = timing_metrics["policy_training"]
     total_time = timing_metrics["total_step_time"]
-    refit_time = timing_metrics["weight_sync"]
-    # If the training time is greater than the generation time, we include the idle time caused by training as part of the generation time.
-    # if training time > generation time, generation time = training time
-    # if training time < generation time, generation time = training time + exposed generation time
-    generation_time = (
-        timing_metrics["exposed_generation"]
-        + timing_metrics["policy_and_reference_logprobs"]
-        + timing_metrics["policy_training"]
+    # SYNC GRPO times its refits inside prepare_for_generation/total, async GRPO under weight_sync
+    refit_time = (
+        timing_metrics["weight_sync"]
+        if "weight_sync" in timing_metrics
+        else timing_metrics["prepare_for_generation/total"]
     )
+    if "generation" in timing_metrics:  # SYNC GRPO: generation never overlaps training
+        generation_time = timing_metrics["generation"]
+    else:  # Async GRPO
+        # If the training time is greater than the generation time, we include the idle time caused by training as part of the generation time.
+        # if training time > generation time, generation time = training time
+        # if training time < generation time, generation time = training time + exposed generation time
+        generation_time = (
+            timing_metrics["exposed_generation"]
+            + timing_metrics["policy_and_reference_logprobs"]
+            + timing_metrics["policy_training"]
+        )
 
     num_nodes = master_config["cluster"]["num_nodes"]
     gpus_per_node = master_config["cluster"]["gpus_per_node"]
