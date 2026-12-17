@@ -31,8 +31,10 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
         self.batch_level_baseline = estimator_config.get("batch_level_baseline", False)
 
         if (not self.minus_baseline) and (self.batch_level_baseline or self.use_leave_one_out_baseline):
-            print("[WARNING] minus_baseline=False. Ignoring `batch_level_baseline` and `use_leave_one_out_baseline` settings.")
-        
+            print(
+                "[WARNING] minus_baseline=False. Ignoring `batch_level_baseline` and `use_leave_one_out_baseline` settings."
+            )
+
         # Normalization
         self.normalize_rewards = estimator_config.get("normalize_rewards", True)
 
@@ -101,7 +103,10 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
             else:
                 # prompt-level baseline
                 baseline, _ = calculate_baseline_and_std_per_prompt(
-                    prompt_ids, rewards, torch.ones_like(rewards), leave_one_out_baseline=self.use_leave_one_out_baseline
+                    prompt_ids,
+                    rewards,
+                    torch.ones_like(rewards),
+                    leave_one_out_baseline=self.use_leave_one_out_baseline,
                 )
             adv = rewards - baseline
         else:
