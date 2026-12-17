@@ -11,6 +11,7 @@ wandb.util.VALUE_BYTES_LIMIT = 10_000_000
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig, _should_use_nemo_gym, async_grpo_train, setup
+from nemo_rl.algorithms.grpo_sync import grpo_train
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
@@ -152,8 +153,22 @@ def main() -> None:
             max_trajectory_age_steps=async_config["max_trajectory_age_steps"],
         )
     else:
-        raise NotImplementedError(
-            "Synchronous GRPO has been removed; enable grpo.async_grpo.enabled and policy.generation.vllm_cfg.async_engine."
+        print("🚀 Running SYNC GRPO training")
+
+        # Run SYNC GRPO training
+        grpo_train(
+            policy=policy,
+            policy_generation=policy_generation,
+            dataloader=dataloader,
+            val_dataloader=None,
+            tokenizer=tokenizer,
+            loss_fn=loss_fn,
+            task_to_env=task_to_env,
+            val_task_to_env=val_task_to_env,
+            logger=logger,
+            checkpointer=checkpointer,
+            grpo_save_state=grpo_state,
+            master_config=master_config,
         )
 
 

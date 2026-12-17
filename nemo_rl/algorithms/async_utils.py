@@ -32,6 +32,30 @@ _NG_TASK_INDEX_KEY = "_ng_task_index"
 _NEXT_NG_TASK_INDEX_KEY = "next_ng_task_index"
 
 
+def stamp_ng_task_indices(batch: BatchedDataDict[DatumSpec], first_task_index: int) -> int:
+    """Stamp consecutive NeMo-Gym task indices on the prompts of a batch, before it is repeated per generation.
+
+    Used by the trajectory collector and by SYNC GRPO, so that every prompt keeps a globally increasing task index.
+
+    Args:
+        batch: Batch whose "extra_env_info" holds one NeMo-Gym row (dict) per prompt. The rows are replaced by stamped
+            copies.
+        first_task_index: Task index of the first prompt of the batch.
+
+    Returns:
+        The task index of the prompt after the last one of this batch.
+    """
+    stamped_extra_env_info = []
+    for offset, row in enumerate(batch["extra_env_info"]):
+        if not isinstance(row, dict):
+            raise TypeError(f"Expected NeMo-Gym extra_env_info row to be a dict, got {type(row)}")
+        stamped_row = dict(row)
+        stamped_row[_NG_TASK_INDEX_KEY] = first_task_index + offset
+        stamped_extra_env_info.append(stamped_row)
+    batch["extra_env_info"] = stamped_extra_env_info
+    return first_task_index + len(stamped_extra_env_info)
+
+
 @ray.remote  # pragma: no cover
 class ReplayBuffer:
     """Replay buffer storing per-prompt groups.
@@ -881,15 +905,7 @@ class AsyncTrajectoryCollector:
                 generation_weight_version = self.current_weight_version
 
             batch = batch.slice(0, num_prompts_to_generate)
-            stamped_extra_env_info = []
-            for offset, row in enumerate(batch["extra_env_info"]):
-                if not isinstance(row, dict):
-                    raise TypeError(f"Expected NeMo-Gym extra_env_info row to be a dict, got {type(row)}")
-                stamped_row = dict(row)
-                stamped_row[_NG_TASK_INDEX_KEY] = self._next_ng_task_index + offset
-                stamped_extra_env_info.append(stamped_row)
-            batch["extra_env_info"] = stamped_extra_env_info
-            self._next_ng_task_index += num_prompts_to_generate
+            self._next_ng_task_index = stamp_ng_task_indices(batch, self._next_ng_task_index)
             repeated_batch = batch.repeat_interleave(num_generations)
             prompt_idx = 0
 
