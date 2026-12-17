@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 
 from nemo_rl.algorithms.advantage_estimator.base import BaseAdvantageEstimator
-from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
+from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt, calculate_trivial_comparison_mask
 
 
 class GRPOAdvantageEstimator(BaseAdvantageEstimator):
@@ -58,9 +58,12 @@ class GRPOAdvantageEstimator(BaseAdvantageEstimator):
         if self.normalize_rewards:
             # don't sharpen the ones with no variation
             epsilon = 1e-6
-            non_zero_std_mask = std > 0
-            advantages[non_zero_std_mask] = advantages[non_zero_std_mask] / (
-                std.unsqueeze(-1)[non_zero_std_mask] + epsilon
+            # The std of a constant comparison set is float32 rounding noise, not variation: dividing by it would blow
+            # the advantage up (e.g. a leave-one-out sample whose groupmates share one reward)
+            is_trivial = calculate_trivial_comparison_mask(
+                prompt_ids, rewards, torch.ones_like(rewards), leave_one_out_baseline=self.use_leave_one_out_baseline
             )
+            normalize_mask = (std > 0) & ~is_trivial
+            advantages[normalize_mask] = advantages[normalize_mask] / (std.unsqueeze(-1)[normalize_mask] + epsilon)
 
         return advantages.expand(mask.shape)

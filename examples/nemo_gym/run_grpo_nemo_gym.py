@@ -1,6 +1,8 @@
 import argparse
+import io
 import os
 import pprint
+import sys
 import time
 
 # Increase the W&B single object size warning threshold. Initially 100_000 (100 KB) -> 10_000_000 (10 MB)
@@ -11,6 +13,7 @@ wandb.util.VALUE_BYTES_LIMIT = 10_000_000
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig, _should_use_nemo_gym, async_grpo_train, setup
+from nemo_rl.algorithms.grpo_sync import grpo_train
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
@@ -34,6 +37,10 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
 
 def main() -> None:
     """Main entry point."""
+    # ray.sub redirects the driver's stdout to ray-driver.log, which Python block-buffers. Flush every line so the log
+    # shows the driver's prints (and the Ray-forwarded worker logs) as they happen, including where a stall is stuck.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     main_start = time.perf_counter()
     log_container_init_timing()
 
@@ -152,8 +159,22 @@ def main() -> None:
             max_trajectory_age_steps=async_config["max_trajectory_age_steps"],
         )
     else:
-        raise NotImplementedError(
-            "Synchronous GRPO has been removed; enable grpo.async_grpo.enabled and policy.generation.vllm_cfg.async_engine."
+        print("🚀 Running SYNC GRPO training")
+
+        # Run SYNC GRPO training
+        grpo_train(
+            policy=policy,
+            policy_generation=policy_generation,
+            dataloader=dataloader,
+            val_dataloader=None,
+            tokenizer=tokenizer,
+            loss_fn=loss_fn,
+            task_to_env=task_to_env,
+            val_task_to_env=val_task_to_env,
+            logger=logger,
+            checkpointer=checkpointer,
+            grpo_save_state=grpo_state,
+            master_config=master_config,
         )
 
 
