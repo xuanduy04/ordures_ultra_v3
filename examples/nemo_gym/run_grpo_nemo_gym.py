@@ -1,6 +1,8 @@
 import argparse
+import io
 import os
 import pprint
+import sys
 import time
 
 # Increase the W&B single object size warning threshold. Initially 100_000 (100 KB) -> 10_000_000 (10 MB)
@@ -35,6 +37,10 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
 
 def main() -> None:
     """Main entry point."""
+    # ray.sub redirects the driver's stdout to ray-driver.log, which Python block-buffers. Flush every line so the log
+    # shows the driver's prints (and the Ray-forwarded worker logs) as they happen, including where a stall is stuck.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     main_start = time.perf_counter()
     log_container_init_timing()
 

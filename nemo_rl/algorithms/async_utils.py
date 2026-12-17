@@ -594,6 +594,10 @@ class AsyncTrajectoryCollector:
         ] = {}  # Prompt-group completions (counts once per prompt_idx; success + failure)
         self._counter_lock: _threading.Lock = _threading.Lock()
 
+        # First unrecoverable collection error; check_health() raises it so the trainer fails instead of waiting forever
+        self._failure_lock: _threading.Lock = _threading.Lock()
+        self._fatal_error_message: Optional[str] = None
+
         # Timer for efficiency metrics
         self._efficiency_timer = ThreadSafeTimer(context={"worker": "collector"})
         self._next_ng_task_index = next_ng_task_index
@@ -764,7 +768,53 @@ class AsyncTrajectoryCollector:
         """Return a snapshot of the collector's internal state for driver-side diagnostics."""
         with self._threads_lock:
             inflight_workers = len(self._inflight_threads)
-        return {"running": self.running, "data_exhausted": self.data_exhausted, "inflight_workers": inflight_workers}
+        with self._generation_check_lock:
+            generating_targets = sorted(self._generating_targets)
+        # Only report the targets training can still consume: the counters keep every target ever generated
+        oldest_target = self.current_weight_version - int(
+            self.master_config["grpo"]["async_grpo"]["max_trajectory_age_steps"]
+        )
+        with self._counter_lock:
+            spawned_per_target = {t: n for t, n in sorted(self._spawned_per_target.items()) if t >= oldest_target}
+            completed_per_target = {t: n for t, n in sorted(self._completed_per_target.items()) if t >= oldest_target}
+            buffered_per_target = {t: n for t, n in sorted(self._buffered_per_target.items()) if t >= oldest_target}
+        return {
+            "running": self.running,
+            "data_exhausted": self.data_exhausted,
+            "inflight_workers": inflight_workers,
+            "current_weight_version": self.current_weight_version,
+            "generating_targets": generating_targets,
+            "spawned_per_target": spawned_per_target,
+            "completed_per_target": completed_per_target,
+            "buffered_per_target": buffered_per_target,
+            "paused_for_generation_limits": not self._generation_limit_cleared.is_set(),
+            "paused_for_refit": not self._refit_pause_cleared.is_set(),
+        }
+
+    def check_health(self) -> None:
+        """Raise the first unrecoverable collection error, if any.
+
+        The trainer calls this while it waits for trajectories. The collector never regenerates the target the trainer
+        waits on, so without this check a target whose prompt groups were lost makes training wait forever.
+
+        Raises:
+            RuntimeError: If the collector recorded an unrecoverable error.
+        """
+        with self._failure_lock:
+            fatal_error_message = self._fatal_error_message
+        if fatal_error_message is not None:
+            raise RuntimeError(fatal_error_message)
+
+    def _record_fatal_error(self, message: str) -> None:
+        """Record an unrecoverable collection error for check_health(); the first recorded error wins.
+
+        Args:
+            message: Description of the error, including its traceback.
+        """
+        with self._failure_lock:
+            if self._fatal_error_message is None:
+                self._fatal_error_message = message
+        print(f"❌ FATAL in trajectory collection, training stops at its next health check: {message}", flush=True)
 
     def _collection_loop(self):
         """Run the collection loop in background thread."""
@@ -834,6 +884,9 @@ class AsyncTrajectoryCollector:
             import traceback
 
             traceback.print_exc()
+            # Nothing generates trajectories anymore, so the trainer would wait forever
+            if self.running:
+                self._record_fatal_error(f"Trajectory collection loop failed: {e!r}\n{traceback.format_exc()}")
         finally:
             if self._inflight_threads:
                 print(f"⏳ Waiting for {len(self._inflight_threads)} pending gap-fill workers to complete...")
@@ -851,6 +904,7 @@ class AsyncTrajectoryCollector:
 
     def _process_batch(self, batch: BatchedDataDict[DatumSpec]) -> None:
         """Process a single batch and generate for one target weight."""
+        target_weight: Optional[int] = None
         try:
             generation_weight_version = self.current_weight_version
             num_generations = self.master_config["grpo"]["num_generations_per_prompt"]
@@ -941,6 +995,12 @@ class AsyncTrajectoryCollector:
             import traceback
 
             traceback.print_exc()
+            # The reserved target may now never be released or fully generated, so the trainer could wait forever
+            if target_weight is not None and self.running:
+                self._record_fatal_error(
+                    f"Processing a batch for target weight {target_weight} failed after reserving it: {e!r}\n"
+                    f"{traceback.format_exc()}"
+                )
 
     def get_weight_version(self) -> int:
         return self.current_weight_version
@@ -1149,10 +1209,39 @@ class AsyncTrajectoryCollector:
         num_generations: int,
         group_num: int,
         retry_count: int = 0,
+        buffered_task_indices: Optional[set[int]] = None,
+        num_spawned_prompt_groups: Optional[int] = None,
     ) -> None:
+        """Generate the prompt groups of a batch for one target weight and push them to the replay buffer.
+
+        A failed attempt is retried for the prompt groups that are not buffered yet. When the retries run out, the
+        collector records a fatal error that check_health() raises to the trainer.
+
+        Args:
+            repeated_batch: Prompts repeated num_generations times, each prompt stamped with its NeMo-Gym task index.
+            generation_weight_version: Weight version that generates the trajectories.
+            target_weight_version: Training step the trajectories are for.
+            prompt_idx: Index shown in log messages.
+            num_generations: Number of generations per prompt.
+            group_num: NeMo-Gym group number of the batch.
+            retry_count: Number of attempts made before this one.
+            buffered_task_indices: Task indices of the prompt groups of the original batch that earlier attempts
+                buffered. None on the first attempt.
+            num_spawned_prompt_groups: Number of prompt groups of the original batch, counted when the reservation is
+                released. None on the first attempt.
+        """
         MAX_RETRIES = 3
         RETRY_DELAY_BASE = 1.0  # seconds
         _retry_spawned = False  # Flag to skip finally cleanup when retry is spawned
+        # Shared by every attempt on this batch, so that a retry only regenerates the prompt groups still missing
+        buffered = buffered_task_indices if buffered_task_indices is not None else set()
+        num_prompt_groups = (
+            num_spawned_prompt_groups
+            if num_spawned_prompt_groups is not None
+            else repeated_batch.size // num_generations
+        )
+        expected_task_indices: Optional[set[int]] = None
+        push_tasks: list[Any] = []
 
         worker_start = time.perf_counter()
 
@@ -1208,6 +1297,8 @@ class AsyncTrajectoryCollector:
                         trajectory_group, generation_weight_version, target_weight_version
                     )
                     if status == "success":
+                        if prompt_group_task_index is not None:
+                            buffered.add(prompt_group_task_index)
                         # Debug: track successfully buffered workers per target weight
                         with self._counter_lock:
                             self._buffered_per_target[target_weight_version] = (
@@ -1255,6 +1346,8 @@ class AsyncTrajectoryCollector:
             assert _should_use_nemo_gym(self.master_config), (
                 "We currently only support the NeMo Gym path in Async GRPO!"
             )
+            # _process_batch stamps every prompt with its NeMo-Gym task index before repeating it
+            expected_task_indices = {int(row[_NG_TASK_INDEX_KEY]) for row in repeated_batch["extra_env_info"]}
 
             # Run rollout for this prompt group
             # Async engine supports concurrent generation; avoid locking
@@ -1273,7 +1366,6 @@ class AsyncTrajectoryCollector:
                 master_config=self.master_config,
                 group_num=group_num,
             )
-            push_tasks = []
             async for nemo_gym_rollout_result in itr:
                 final_batch = nemo_gym_rollout_result.final_batch
                 rollout_metrics = nemo_gym_rollout_result.rollout_metrics
@@ -1289,6 +1381,14 @@ class AsyncTrajectoryCollector:
 
             await gather(*push_tasks)
 
+            # A stream that ends without some prompt groups leaves its target short for good, so retry those groups
+            missing_task_indices = expected_task_indices - buffered
+            if missing_task_indices:
+                raise RuntimeError(
+                    f"NeMo-Gym rollouts ended without buffering {len(missing_task_indices)} prompt groups "
+                    f"(task indices {sorted(missing_task_indices)})"
+                )
+
         except Exception:
             import traceback
 
@@ -1297,10 +1397,22 @@ class AsyncTrajectoryCollector:
             )
             self._efficiency_timer.record("wasted/failed_trajectory", time.perf_counter() - worker_start)
 
+            # Let the prompt groups yielded before the error reach the buffer, so that a retry skips them
+            await gather(*push_tasks, return_exceptions=True)
+            missing_task_indices = None if expected_task_indices is None else expected_task_indices - buffered
+
             # Retry logic for transient errors (e.g., HTTP 500 from Penguin server)
-            if retry_count < MAX_RETRIES and self.running:
+            if missing_task_indices is not None and not missing_task_indices:
+                print(
+                    f"   ✅ Every prompt group of this batch is buffered (target_weight={target_weight_version}), "
+                    "no retry needed"
+                )
+            elif missing_task_indices is not None and retry_count < MAX_RETRIES and self.running:
                 retry_delay = RETRY_DELAY_BASE * (2**retry_count)  # Exponential backoff
-                print(f"   🔄 Retrying in {retry_delay:.1f}s (attempt {retry_count + 1}/{MAX_RETRIES})...")
+                print(
+                    f"   🔄 Retrying the {len(missing_task_indices)} missing prompt groups in {retry_delay:.1f}s "
+                    f"(attempt {retry_count + 1}/{MAX_RETRIES})..."
+                )
                 await asyncio_sleep(retry_delay)
 
                 # Remove from thread tracking before recursive call
@@ -1309,15 +1421,23 @@ class AsyncTrajectoryCollector:
                     if current in self._inflight_threads:
                         self._inflight_threads.remove(current)
 
+                # Only regenerate the prompt groups still missing: the buffered ones would become duplicates
+                missing_rows = [
+                    i
+                    for i, row in enumerate(repeated_batch["extra_env_info"])
+                    if int(row[_NG_TASK_INDEX_KEY]) in missing_task_indices
+                ]
                 _retry_spawned = True  # Skip finally cleanup - retry worker handles it
                 return await self._run_prompt_group_worker(
-                    repeated_batch,
+                    repeated_batch.select_indices(missing_rows),
                     generation_weight_version,
                     target_weight_version,
                     prompt_idx,
                     num_generations,
                     group_num,
                     retry_count + 1,
+                    buffered,
+                    num_prompt_groups,
                 )
             else:
                 print(f"   ⚠️ Max retries ({MAX_RETRIES}) exceeded - trajectory will NOT be buffered!")
@@ -1325,6 +1445,15 @@ class AsyncTrajectoryCollector:
                 import traceback
 
                 traceback.print_exc()
+                # Fail the training job instead of letting it wait forever on the target of these prompt groups
+                if self.running:
+                    num_missing = "unknown" if missing_task_indices is None else len(missing_task_indices)
+                    self._record_fatal_error(
+                        f"Prompt group worker for target weight {target_weight_version} (generation weight "
+                        f"{generation_weight_version}) gave up after {retry_count + 1} attempts with {num_missing} "
+                        f"prompt groups missing, so training could wait forever for this target. Last error:\n"
+                        f"{traceback.format_exc()}"
+                    )
         finally:
             # Skip cleanup if we spawned a retry worker (it will handle cleanup)
             if _retry_spawned:
@@ -1335,9 +1464,10 @@ class AsyncTrajectoryCollector:
             # This prevents gap-filling from spawning duplicate workers while the
             # initial batch is still in-flight.
             with self._counter_lock:
-                self._completed_per_target[target_weight_version] = self._completed_per_target.get(
-                    target_weight_version, 0
-                ) + (repeated_batch.size // num_generations)
+                # Count the prompt groups of the original batch: a retry only carries the missing ones
+                self._completed_per_target[target_weight_version] = (
+                    self._completed_per_target.get(target_weight_version, 0) + num_prompt_groups
+                )
                 completed_count = self._completed_per_target[target_weight_version]
                 spawned_count = self._spawned_per_target.get(target_weight_version, 0)
                 buffered_count = self._buffered_per_target.get(target_weight_version, 0)
