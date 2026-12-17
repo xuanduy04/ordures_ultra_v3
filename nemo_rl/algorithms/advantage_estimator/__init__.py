@@ -35,6 +35,7 @@ from nemo_rl.algorithms.advantage_estimator.krpo import KalmanFilterAdvantageEst
 from nemo_rl.algorithms.advantage_estimator.opd import OPDAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.rae import RoleConditionedAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.reinforce import ReinforcePlusPlusAdvantageEstimator
+from nemo_rl.algorithms.advantage_estimator.test import TestAdvantageEstimator
 
 
 class AdvantageEstimatorConfig(TypedDict):
@@ -72,6 +73,7 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "ebpo": EmpiricalBayesAdvantageEstimator,
     "empirical_bayes": EmpiricalBayesAdvantageEstimator,
     "rae": RoleConditionedAdvantageEstimator,
+    "test": TestAdvantageEstimator,
     # "opd": OPDAdvantageEstimator,  # OPD is removed from this dict due to it requiring unique configurations
 }
 

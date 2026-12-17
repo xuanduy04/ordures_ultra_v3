@@ -86,6 +86,14 @@ class JamesSteinAdvantageEstimator(BaseAdvantageEstimator):
 
         lam = (v_bar / (v_bar + s_bar + 1e-6))[group_ids]
         baseline = (1 - lam) * (total[group_ids] - rewards) / (m[group_ids] - 1) + lam * mu_bar[group_ids]
-        self.last_metrics = {"jspo/lambda_mean": lam.mean().item()}
+        stats = {"lambda_mean": lam, "v_bar_mean": v_bar[group_ids], "s_bar_mean": s_bar[group_ids]}
+        if self.per_environment:
+            self.last_metrics = {
+                f"jspo/{key}/{name}": value[env_ids == env].mean().item()
+                for key, value in stats.items()
+                for name, env in env_of_name.items()
+            }
+        else:
+            self.last_metrics = {f"jspo/{key}": value.mean().item() for key, value in stats.items()}
 
         return (rewards - baseline).unsqueeze(-1).expand(mask.shape)
