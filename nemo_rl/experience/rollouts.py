@@ -1020,10 +1020,14 @@ def _calculate_single_metric(
         f"{key_name}/max": max(values),
         f"{key_name}/mean": sum(values) / batch_size,
         f"{key_name}/median_approx": statistics.median(values),  # median values are later averaged
-        f"{key_name}/stddev_approx": statistics.stdev(values) if len(values) > 1 else math.nan,  # std values are later averaged
+        f"{key_name}/stddev_approx": statistics.stdev(values)
+        if len(values) > 1
+        else math.nan,  # std values are later averaged
     }
     if percentile:
-        metrics.update({f"{key_name}/p{p}_approx": _pct(values, p) for p in percentile if 0 <= p <= 100})   # percentiles are later averaged
+        metrics.update(
+            {f"{key_name}/p{p}_approx": _pct(values, p) for p in percentile if 0 <= p <= 100}
+        )  # percentiles are later averaged
     if histogram:
         metrics[f"{key_name}/histogram"] = _make_histogram(values)
     return metrics
@@ -1042,6 +1046,7 @@ async def run_async_nemo_gym_rollout(
     master_config=None,
     group_num: Optional[int] = None,
     returns_entire_batch: bool = False,
+    restore_input_order: bool = False,  # Sort the rows of each prompt group into input order (SYNC GRPO)
 ) -> AsyncGenerator[AsyncNemoGymRolloutResult, None]:
     """Run multi-turn rollouts with NeMo-Gym. Please refer to the `run_async_multi_turn_rollout` docs for more information on the parameters."""
     # We leverage the same `extra_env_info` key as `run_async_multi_turn_rollout`.
@@ -1113,6 +1118,10 @@ async def run_async_nemo_gym_rollout(
                 rowidxs = groupidx_to_rowidx.pop(groupidx)
 
                 if returns_entire_batch:  # We expect the rollouts to be heterogenous
+                    rollouts, _ = zip(*sorted(zip(rollouts, rowidxs), key=lambda p: p[1]))
+                elif restore_input_order:
+                    # Rollouts arrive in completion order; restore the input order so the batch does not depend on
+                    # rollout timing (matters for order-dependent advantage estimators such as KRPO and RAE)
                     rollouts, _ = zip(*sorted(zip(rollouts, rowidxs), key=lambda p: p[1]))
 
                 async_nemo_gym_rollout_result = _postprocess_single_group(
