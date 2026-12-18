@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar, Generic, Sequence, Mapping, Self, ClassVar, get_args, get_origin, cast
 
 
-from nemo_rl.algorithms.advantage_estimator import BaseAdvantageEstimator, ADVANTAGE_ESTIMATOR_MAPPING
+from nemo_rl.algorithms.advantage_estimator import BaseAdvantageEstimator, create_advantage_estimator
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -21,13 +21,6 @@ DEFAULT_MAX_ADVANTAGE_PENALTY = 6767
 DEFAULT_CONFIG_KEYS = frozenset(
     {"default_weight", "default_advantage_penalty_normalizer", "default_max_advantage_penalty"}
 )
-
-_PENALTY_NORMALIZER_DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
-    "reinforce_plus_plus": {"minus_baseline": False},
-    "reinforceplusplus": {"minus_baseline": False},
-    "reinforce++": {"minus_baseline": False},
-    "grpo": {"normalize_rewards": True, "use_leave_one_out_baseline": False},
-}
 
 
 # ========================= Definition ========================= #
@@ -53,19 +46,19 @@ class BaseAdvantagePenaltySettings:
 def _resolve_common_settings(
     name: str, block: Mapping[str, Any], cfg: Mapping[str, Any], loss_config: dict
 ) -> dict[str, Any]:
-    normalizer_name = block.get(
+    normalizer_config = block.get(
         "advantage_penalty_normalizer",
         cfg.get("default_advantage_penalty_normalizer", DEFAULT_ADVANTAGE_PENALTY_NORMALIZER_NAME),
     )
-    # Validate against the dict actually indexed below (fixes the latent KeyError)
-    if normalizer_name not in _PENALTY_NORMALIZER_DEFAULT_CONFIGS:
+    if isinstance(normalizer_config, str):
+        normalizer_config = {"name": normalizer_config}
+
+    try:
+        normalizer = create_advantage_estimator(normalizer_config, loss_config)
+    except Exception as e:
         raise ValueError(
-            f"Invalid advantage_penalty_normalizer {normalizer_name!r} for penalty {name!r}. "
-            f"Supported: {sorted(_PENALTY_NORMALIZER_DEFAULT_CONFIGS)}"
-        )
-    normalizer = ADVANTAGE_ESTIMATOR_MAPPING[normalizer_name](
-        {**_PENALTY_NORMALIZER_DEFAULT_CONFIGS[normalizer_name], "name": normalizer_name}, loss_config
-    )
+            f"Invalid advantage_penalty_normalizer {normalizer_config["name"]!r} for penalty {name!r}."
+        ) from e
 
     weight = abs(block.get("weight", cfg.get("default_weight", DEFAULT_ADVANTAGE_PENALTY_WEIGHT)))
     max_advantage_penalty = abs(
