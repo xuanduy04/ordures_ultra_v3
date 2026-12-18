@@ -27,6 +27,7 @@ from megatron.core.optimizer import ChainedOptimizer
 from megatron.core.parallel_state import get_pipeline_model_parallel_group, is_pipeline_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
+from megatron.core.utils import get_attr_wrapped_model
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.interfaces import LossFunction
@@ -471,7 +472,11 @@ class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
 
     @wrap_with_nvtx_name("megatron_policy_worker/get_logprobs")
     def get_logprobs(
-        self, *, data: BatchedDataDict[Any], micro_batch_size: Optional[int] = None
+        self,
+        *,
+        data: BatchedDataDict[Any],
+        micro_batch_size: Optional[int] = None,
+        segment_probe: Optional[dict[str, Any]] = None,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -479,10 +484,16 @@ class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
         internally converts to left-padded format for computation, and returns outputs in right-padded format. If
         micro_batch_size is provided, it will be used instead of the configured logprob_batch_size.
 
+        If segment_probe is provided (semantic loop onset detection, see
+        nemo_rl/algorithms/advantage_penalties/semantic_loop.py), the decoder's final hidden states of the same forward
+        pass are reduced to one similarity and one match per sentence. segment_probe is the output of get_segment_probe
+        ("tables", "match_window", "min_segment_tokens" and "max_segment_tokens"), and data must hold "segment_stop".
+
         Returns:
             a BatchedDataDict with key "logprobs" and shape [batch_size, sequence_length]. We use the convention that
             the logprob of the first token is 0 so that the sequence length is maintained. The logprob of input token i
-            is specified at position i in the output logprobs tensor.
+            is specified at position i in the output logprobs tensor. With segment_probe, also "segment_similarity" and
+            "segment_match" of shape [batch_size, max number of segments of a row].
         """
         self.timer.start("get_logprobs")
         no_grad = torch.no_grad()
@@ -497,18 +508,50 @@ class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
             data, self.cfg, logprob_batch_size, straggler_timer=self.mcore_state.straggler_timer
         )
 
-        list_of_logprobs = megatron_forward_backward(
-            model=self.model,
-            cfg=self.cfg,
-            data_iterator=mb_iterator,
-            seq_length=padded_seq_length,
-            mbs=micro_batch_size,
-            num_microbatches=num_microbatches,
-            post_processing_fn=LogprobsPostProcessor(cfg=self.cfg),
-            forward_only=True,
-            defer_fp32_logits=self.defer_fp32_logits,
-            straggler_timer=self.mcore_state.straggler_timer,
-        )
+        # Semantic loop onset detection: capture the decoder output (final hidden states) of every micro-batch with a
+        # forward hook, for LogprobsPostProcessor to reduce right after the forward pass.
+        post_processor_probe = None
+        decoder_hook = None
+        if segment_probe is not None:
+            captured_hidden: dict[str, torch.Tensor] = {}
+            post_processor_probe = {
+                **segment_probe,
+                "tables": {name: table.cuda() for name, table in segment_probe["tables"].items()},
+                "captured": captured_hidden,
+            }
+            decoder_hook = get_attr_wrapped_model(self.model, "decoder").register_forward_hook(
+                lambda _module, _inputs, output: captured_hidden.__setitem__("hidden", output)
+            )
+
+        try:
+            list_of_logprobs = megatron_forward_backward(
+                model=self.model,
+                cfg=self.cfg,
+                data_iterator=mb_iterator,
+                seq_length=padded_seq_length,
+                mbs=micro_batch_size,
+                num_microbatches=num_microbatches,
+                post_processing_fn=LogprobsPostProcessor(cfg=self.cfg, segment_probe=post_processor_probe),
+                forward_only=True,
+                defer_fp32_logits=self.defer_fp32_logits,
+                straggler_timer=self.mcore_state.straggler_timer,
+            )
+        finally:
+            if decoder_hook is not None:
+                decoder_hook.remove()
+
+        # Semantic loop onset detection: the per-segment tensors of the micro-batches (None on non-last PP stages)
+        segment_tensors: dict[str, Optional[torch.Tensor]] = {}
+        if segment_probe is not None:
+            for key in ("segment_similarity", "segment_match"):
+                if is_pipeline_last_stage(ignore_virtual=True):
+                    # Micro-batches have different numbers of segments: pad to the widest one, then stack the rows
+                    width = max(max(l[key].shape[1] for l in list_of_logprobs), 1)
+                    segment_tensors[key] = torch.cat(
+                        [torch.nn.functional.pad(l[key], (0, width - l[key].shape[1])) for l in list_of_logprobs], dim=0
+                    )
+                else:
+                    segment_tensors[key] = None
 
         if is_pipeline_last_stage(ignore_virtual=True):
             all_log_probs_padded = []
@@ -530,6 +573,10 @@ class MegatronPolicyWorker(AbstractPolicyWorker, ColocatablePolicyInterface):
         no_grad.__exit__(None, None, None)
         self.timer.stop("get_logprobs")
         result = BatchedDataDict[LogprobOutputSpec](logprobs=logprobs).to("cpu")
+        if segment_probe is not None:
+            for key, tensor in broadcast_tensors_from_last_stage(segment_tensors).items():
+                result[key] = tensor.cpu()
+        del segment_tensors
         del logprobs
         gc.collect()
         torch.cuda.empty_cache()
