@@ -1,6 +1,5 @@
-
 from abc import ABC, abstractmethod
-from typing import Any, Optional, TypedDict
+from typing import Any, NotRequired, Optional, TypedDict
 
 import ray
 import torch
@@ -15,6 +14,10 @@ class LogprobOutputSpec(TypedDict):
     """logprobs: Tensor of log probabilities."""
 
     logprobs: torch.Tensor
+    # Only with the semantic loop onset detection (get_logprobs with segment_probe): one value per sentence, shape
+    # [batch_size, max number of segments]. Cosine to the most similar earlier segment, and that segment's number.
+    segment_similarity: NotRequired[torch.Tensor]
+    segment_match: NotRequired[torch.Tensor]
 
 
 class ReferenceLogprobOutputSpec(TypedDict):
@@ -44,11 +47,13 @@ class PolicyInterface(ABC):
         self,
         data: BatchedDataDict[GenerationDatumSpec],
         timer: Optional[Timer] = None,
+        segment_probe: Optional[dict[str, Any]] = None,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get logprobs of actions from observations.
 
         Args:
             data: BatchedDataDict containing rollouts (tokens)
+            segment_probe: Settings of the semantic loop onset detection, None to leave it off
 
         Returns:
             BatchedDataDict containing:
@@ -153,9 +158,7 @@ class PolicyInterface(ABC):
 
 class ColocatablePolicyInterface(PolicyInterface):
     @abstractmethod
-    def init_collective(
-        self, ip: str, port: int, world_size: int, *, train_world_size: int
-    ) -> list[ray.ObjectRef]:
+    def init_collective(self, ip: str, port: int, world_size: int, *, train_world_size: int) -> list[ray.ObjectRef]:
         pass
 
     @abstractmethod
@@ -171,15 +174,11 @@ class ColocatablePolicyInterface(PolicyInterface):
         pass
 
     @abstractmethod
-    def stream_weights_via_ipc_zmq(
-        self, *args: Any, **kwargs: Any
-    ) -> list[ray.ObjectRef]:
+    def stream_weights_via_ipc_zmq(self, *args: Any, **kwargs: Any) -> list[ray.ObjectRef]:
         pass
 
     @abstractmethod
-    def broadcast_weights_for_collective(
-        self, kv_scales: Optional[dict[str, float]] = None
-    ) -> list[ray.ObjectRef]:
+    def broadcast_weights_for_collective(self, kv_scales: Optional[dict[str, float]] = None) -> list[ray.ObjectRef]:
         pass
 
     @abstractmethod

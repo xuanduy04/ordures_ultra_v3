@@ -15,6 +15,13 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from nemo_rl.algorithms import opd_outsource as opd_module
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.advantage_penalties import apply_advantage_penalties, create_advantage_penalties
+from nemo_rl.algorithms.advantage_penalties.semantic_loop import (
+    build_boundary_tables,
+    detect_semantic_onsets,
+    get_segment_probe,
+    get_semantic_onset_config,
+    segment_stops,
+)
 from nemo_rl.algorithms.grpo import (
     GRPOSaveState,
     MasterConfig,
@@ -259,7 +266,9 @@ def _compute_logprobs(
     rewards: torch.Tensor,
     master_config: MasterConfig,
     timer: Timer,
-) -> dict[str, float | int]:
+    segment_probe: Optional[dict[str, Any]] = None,
+    segment_stop: Optional[torch.Tensor] = None,
+) -> tuple[dict[str, float | int], Optional[BatchedDataDict[Any]]]:
     """Compute the previous and reference policy logprobs, then the sequence-level logprob error masking.
 
     Sets train_data["prev_logprobs"] and train_data["reference_policy_logprobs"] (zeros when their pass is skipped) and
@@ -271,9 +280,13 @@ def _compute_logprobs(
         rewards: Per-sample rewards, used by the masking statistics.
         master_config: Master configuration.
         timer: Timer for the logprob phases.
+        segment_probe: Settings of the semantic loop onset detection for the policy workers, or None when it is off.
+            When given, the policy's forward pass runs even if the previous logprobs are skipped.
+        segment_stop: Per-sample index where segmentation stops (from segment_stops), required with segment_probe.
 
     Returns:
-        Sequence-level logprob error metrics, keyed as they are logged.
+        Sequence-level logprob error metrics, keyed as they are logged, and the output of the policy's logprob pass when
+        segment_probe is given (None otherwise).
     """
     to_compute_kl = master_config["loss_fn"]["reference_policy_kl_penalty"] > 0
 
@@ -295,7 +308,9 @@ def _compute_logprobs(
         fprop_logprobs = torch.zeros_like(train_data["generation_logprobs"])
     # The reference logprobs pass needs the prepared policy too, so only skip the preparation when both passes are
     # skipped (NeMo-RL v0.7.0): a colocated policy is offloaded until then
-    if not skip_prev_logprobs or to_compute_kl:
+    # The semantic loop onset detection reads the hidden states of the policy's forward pass, so with a segment_probe
+    # that pass runs (and the policy is prepared for it) even though prev_logprobs stay skipped
+    if not skip_prev_logprobs or to_compute_kl or segment_probe is not None:
         print("▶ Preparing for logprob inference...")
         with timer.time("logprob_inference_prep"):
             gc.collect()
@@ -303,8 +318,20 @@ def _compute_logprobs(
             policy.prepare_for_lp_inference()
 
     print("▶ Computing logprobs...", flush=True)
+    policy_logprob_output = None
     with timer.time("policy_and_reference_logprobs"):
-        if not skip_prev_logprobs:
+        if segment_probe is not None:
+            train_data["segment_stop"] = segment_stop
+            policy_logprob_output = policy.get_logprobs(
+                train_data,  # pyrefly: ignore[bad-argument-type]  Same data type as the plain call below
+                timer=timer,
+                segment_probe=segment_probe,
+            )
+            # Only the pass above needs the stop indices: keep them out of the reference pass and training
+            del train_data["segment_stop"]
+            if not skip_prev_logprobs:
+                fprop_logprobs = policy_logprob_output["logprobs"]
+        elif not skip_prev_logprobs:
             fprop_logprobs = policy.get_logprobs(train_data, timer=timer)["logprobs"]
 
         if to_compute_kl:
@@ -351,7 +378,7 @@ def _compute_logprobs(
         "min_seq_mult_prob_error_after_mask": min_seq_mult_prob_error_after_mask,
         "num_masked_seqs_by_logprob_error": num_masked_seqs,
         "masked_correct_pct": masked_correct_pct,
-    }
+    }, policy_logprob_output
 
 
 def _compute_advantages(
@@ -908,6 +935,14 @@ def grpo_train(
         for config in penalty.penalties:
             print(f"  ✓ {config.name} uses {config.settings.normalizer.name} normalization for advantage penalties")
 
+    # Semantic loop onset detection (optional block of the N-gram repetition penalty): locate where a looping rollout
+    # begins re-saying earlier steps, from the policy's hidden states in the logprob pass
+    semantic_onset = get_semantic_onset_config(master_config)
+    semantic_onset_tables = build_boundary_tables(tokenizer) if semantic_onset is not None else None
+    semantic_onset_bar: Optional[float] = None  # recalibrated every step from the clean rollouts
+    if semantic_onset is not None:
+        print(f"  ✓ Semantic loop onset detection is on: {dict(semantic_onset[0])}")
+
     # Continue the NeMo-Gym task indices of the latest checkpoint, as the trajectory collector does
     next_ng_task_index = 0
     if last_checkpoint_path is not None:
@@ -1047,7 +1082,29 @@ def grpo_train(
                     train_data, input_lengths, flat_token_mask, flat_messages_content, num_mask_sample_filtered = (
                         _prepare_train_data(repeated_batch, tokenizer, master_config, timer)
                     )
-                    seq_error_metrics = _compute_logprobs(policy, train_data, rewards, master_config, timer)
+                    segment_probe, segment_stop, loop_anchors = None, None, None
+                    if semantic_onset is not None:
+                        segment_probe = get_segment_probe(semantic_onset[0], cast(dict, semantic_onset_tables))
+                        segment_stop, loop_anchors = segment_stops(
+                            repeated_batch["message_log"], train_data["input_lengths"], semantic_onset[1]
+                        )
+                    seq_error_metrics, policy_logprob_output = _compute_logprobs(
+                        policy, train_data, rewards, master_config, timer, segment_probe, segment_stop
+                    )
+                    if semantic_onset is not None:
+                        # Before the advantages: the penalty may start at the semantic onset found here
+                        semantic_onset_bar = detect_semantic_onsets(
+                            repeated_batch,
+                            train_data,
+                            cast(torch.Tensor, segment_stop),
+                            cast(list, loop_anchors),
+                            cast(BatchedDataDict, policy_logprob_output),
+                            cast(dict, semantic_onset_tables),
+                            semantic_onset[0],
+                            semantic_onset_bar,
+                            tokenizer,
+                        )
+                    del policy_logprob_output, segment_stop, loop_anchors
                     advantage_penalty_metrics = _compute_advantages(
                         train_data,
                         repeated_batch,

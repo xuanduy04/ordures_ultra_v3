@@ -26,6 +26,13 @@ from nemo_rl.algorithms.advantage_penalties import (
     apply_advantage_penalties,
     create_advantage_penalties,
 )
+from nemo_rl.algorithms.advantage_penalties.semantic_loop import (
+    build_boundary_tables,
+    detect_semantic_onsets,
+    get_segment_probe,
+    get_semantic_onset_config,
+    segment_stops,
+)
 from nemo_rl.algorithms.interfaces import LossFunction
 from nemo_rl.algorithms.loss_functions import ClippedPGLossConfig, ClippedPGLossDataDict, ClippedPGLossFn
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig, apply_reward_shaping
@@ -1349,6 +1356,14 @@ def async_grpo_train(
         for config in penalty.penalties:
             print(f"  ✓ {config.name} uses {config.settings.normalizer.name} normalization for advantage penalties")
 
+    # Semantic loop onset detection (optional block of the N-gram repetition penalty): locate where a looping rollout
+    # begins re-saying earlier steps, from the policy's hidden states in the logprob pass
+    semantic_onset = get_semantic_onset_config(master_config)
+    semantic_onset_tables = build_boundary_tables(tokenizer) if semantic_onset is not None else None
+    semantic_onset_bar: Optional[float] = None  # recalibrated every step from the clean rollouts
+    if semantic_onset is not None:
+        print(f"  ✓ Semantic loop onset detection is on: {dict(semantic_onset[0])}")
+
     assert not colocated_inference, (
         "Colocated inference is not supported for async GRPO. Please use non-colocated inference."
     )
@@ -1896,10 +1911,44 @@ def async_grpo_train(
                         gc.collect()
                         torch.cuda.empty_cache()
                         policy.prepare_for_lp_inference()
+                if skip_prev_logprobs and semantic_onset is not None:
+                    # The semantic loop onset detection reads the hidden states of the policy's forward pass, so that
+                    # pass runs (and the policy is prepared for it) even though prev_logprobs stay skipped
+                    with timer.time("logprob_inference_prep"):
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        policy.prepare_for_lp_inference()
 
                 print("▶ Computing logprobs...", flush=True)
                 with timer.time("policy_and_reference_logprobs"):
-                    if not skip_prev_logprobs:
+                    if semantic_onset is not None:
+                        semantic_onset_settings, n_gram_size = semantic_onset
+                        segment_stop, loop_anchors = segment_stops(
+                            repeated_batch["message_log"], train_data["input_lengths"], n_gram_size
+                        )
+                        train_data["segment_stop"] = segment_stop
+                        policy_logprob_output = policy.get_logprobs(
+                            train_data,  # pyrefly: ignore[bad-argument-type]  Same data type as the plain call below
+                            timer=timer,
+                            segment_probe=get_segment_probe(semantic_onset_settings, cast(dict, semantic_onset_tables)),
+                        )
+                        # Only the pass above needs the stop indices: keep them out of the reference pass and training
+                        del train_data["segment_stop"]
+                        if not skip_prev_logprobs:
+                            fprop_logprobs = policy_logprob_output["logprobs"]
+                        semantic_onset_bar = detect_semantic_onsets(
+                            repeated_batch,
+                            train_data,
+                            segment_stop,
+                            loop_anchors,
+                            policy_logprob_output,
+                            cast(dict, semantic_onset_tables),
+                            semantic_onset_settings,
+                            semantic_onset_bar,
+                            tokenizer,
+                        )
+                        del policy_logprob_output, segment_stop, loop_anchors
+                    elif not skip_prev_logprobs:
                         fprop_logprobs = policy.get_logprobs(train_data, timer=timer)["logprobs"]
 
                     if to_compute_kl:

@@ -22,16 +22,20 @@ from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_context_parallel_group,
+    get_context_parallel_rank,
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
+from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.utils import StragglerDetector
 
+from nemo_rl.algorithms.advantage_penalties.semantic_loop import match_segments, segment_tokens
 from nemo_rl.algorithms.loss_functions import LossFunction, SequencePackingLossWrapper, SequencePackingFusionLossWrapper
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
+    _get_tokens_on_this_cp_rank,
     allgather_cp_sharded_tensor,
     distributed_vocab_topk,
     from_parallel_logits_to_logprobs,
@@ -329,9 +333,100 @@ class LossPostProcessor:
         return loss_fn_wrapped
 
 
+def local_segment_sums(
+    hidden: torch.Tensor, segments: torch.Tensor, start: int, end: int, cp_rank: int, cp_size: int
+) -> torch.Tensor:
+    """Sum the hidden states this context-parallel rank holds for one packed sequence, per segment.
+
+    Args:
+        hidden: This rank's decoder output for the whole packed micro-batch, shape [tokens / cp_size, hidden].
+        segments: Segment number of every real token of the sequence (0 = not segmented), shape [seq_len].
+        start: cu_seqlens_padded of the sequence.
+        end: cu_seqlens_padded of the next sequence.
+        cp_rank: This rank's index in the context-parallel group.
+        cp_size: Size of the context-parallel group.
+
+    Returns:
+        Tensor of shape [num_segments + 1, hidden]; row 0 collects padding and tokens outside every segment.
+    """
+    # Shard the segment numbers exactly like _pack_sequences_for_megatron sharded the tokens of this sequence.
+    padded = torch.nn.functional.pad(segments, (0, end - start - segments.shape[0]))
+    local_segments = _get_tokens_on_this_cp_rank(padded, cp_rank, cp_size, seq_dim=0)
+    local_hidden = hidden[start // cp_size : end // cp_size].float()
+    sums = local_hidden.new_zeros(int(segments.max()) + 1, hidden.shape[-1])
+    return sums.index_add_(0, local_segments, local_hidden)
+
+
+def segment_matches(
+    hidden: torch.Tensor,
+    data_dict: BatchedDataDict[Any],
+    cu_seqlens_padded: torch.Tensor,
+    segment_probe: Dict[str, Any],
+    sequence_parallel: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """For every sentence of a packed micro-batch, find the earlier sentence whose hidden state is most similar.
+
+    Used by the semantic loop onset detection (nemo_rl/algorithms/advantage_penalties/semantic_loop.py). Every rank of a
+    data-parallel shard receives the same micro-batch, so all of them run the same sequence of collectives here; keep it
+    free of rank-dependent branches.
+
+    Args:
+        hidden: The decoder's output for this micro-batch on this rank (final hidden states, before the output layer),
+            shape [tokens / (cp_size * tp_size), 1, hidden] with sequence parallelism, else [tokens / cp_size, 1,
+            hidden].
+        data_dict: The micro-batch, with "input_ids", "input_lengths", "token_mask" and "segment_stop".
+        cu_seqlens_padded: Padded cumulative sequence lengths of the packed micro-batch.
+        segment_probe: The "tables" of build_boundary_tables (on the GPU) and the settings "match_window",
+            "min_segment_tokens" and "max_segment_tokens".
+        sequence_parallel: Whether the hidden states are scattered across the tensor-parallel ranks.
+
+    Returns:
+        (segment_similarity, segment_match), both of shape [batch_size, max number of segments of a row]: column k - 1
+        belongs to segment k of the row; columns beyond a row's segments are 0.
+    """
+    if sequence_parallel:
+        hidden = gather_from_sequence_parallel_region(
+            hidden, tensor_parallel_output_grad=False, group=get_tensor_model_parallel_group()
+        )
+    hidden = hidden.squeeze(1)  # [tokens / cp_size, hidden]: this CP rank's tokens of every packed sequence
+    cp_group = get_context_parallel_group()
+    cp_size = get_context_parallel_world_size()
+    cp_rank = get_context_parallel_rank()
+    input_ids = data_dict["input_ids"]
+    generated = data_dict["token_mask"].bool()
+    positions = torch.arange(input_ids.shape[1], device=hidden.device)
+    similarities, matches = [], []
+    for i in range(input_ids.shape[0]):
+        length = int(data_dict["input_lengths"][i])
+        # Same call as on the driver (annotate_semantic_onsets), so both sides number the segments identically.
+        segments = segment_tokens(
+            input_ids[i, :length],
+            generated[i, :length] & (positions[:length] < data_dict["segment_stop"][i]),
+            segment_probe["tables"],
+            segment_probe["min_segment_tokens"],
+            segment_probe["max_segment_tokens"],
+        )
+        sums = local_segment_sums(
+            hidden, segments, int(cu_seqlens_padded[i]), int(cu_seqlens_padded[i + 1]), cp_rank, cp_size
+        )
+        if cp_size > 1:
+            torch.distributed.all_reduce(sums, group=cp_group)
+        counts = torch.bincount(segments, minlength=sums.shape[0])
+        similarity, match = match_segments(sums[1:] / counts[1:, None].clamp(min=1), segment_probe["match_window"])
+        similarities.append(similarity)
+        matches.append(match)
+    return (
+        torch.nn.utils.rnn.pad_sequence(similarities, batch_first=True),
+        torch.nn.utils.rnn.pad_sequence(matches, batch_first=True),
+    )
+
+
 class LogprobsPostProcessor:
-    def __init__(self, cfg: PolicyConfig):
+    def __init__(self, cfg: PolicyConfig, segment_probe: Optional[Dict[str, Any]] = None):
         self.cfg = cfg
+        # Semantic loop onset detection, None = off. Holds "captured" (the dict the decoder forward hook writes the
+        # hidden states into) and the arguments of segment_matches.
+        self.segment_probe = segment_probe
 
     def __call__(
         self, data_dict: BatchedDataDict[Any], input_ids: torch.Tensor, cu_seqlens_padded: torch.Tensor
@@ -351,6 +446,22 @@ class LogprobsPostProcessor:
         """
         unpacked_input_ids = data_dict["input_ids"]
         original_seq_length = unpacked_input_ids.shape[1]
+
+        # Semantic loop onset detection: take the decoder output that the forward hook captured for this micro-batch
+        segment_probe = self.segment_probe
+        segment_hidden = None
+        if segment_probe is not None:
+            if not self.cfg["sequence_packing"]["enabled"]:
+                raise RuntimeError(
+                    "The semantic loop onset detection (advantage_penalty.n_gram_repetition.semantic_onset) is only "
+                    "implemented for sequence packing."
+                )
+            if "hidden" not in segment_probe["captured"]:
+                raise RuntimeError(
+                    "The semantic loop onset detection found no captured hidden states: the forward hook on the "
+                    "model's decoder did not fire."
+                )
+            segment_hidden = segment_probe["captured"].pop("hidden")
 
         def processor_fn_inner(output_tensor):
             tp_grp = get_tensor_model_parallel_group()
@@ -382,7 +493,18 @@ class LogprobsPostProcessor:
 
             # Prepend 0 logprob for first token to maintain same sequence length as input
             token_logprobs = torch.cat([torch.zeros_like(token_logprobs[:, :1]), token_logprobs], dim=1)
-            return torch.tensor(0.0, device=token_logprobs.device), {"logprobs": token_logprobs}
+            outputs = {"logprobs": token_logprobs}
+            if segment_probe is not None and segment_hidden is not None:
+                megatron_cfg = self.cfg["megatron_cfg"]
+                outputs["segment_similarity"], outputs["segment_match"] = segment_matches(
+                    segment_hidden,
+                    data_dict,
+                    cu_seqlens_padded,
+                    segment_probe,
+                    sequence_parallel=megatron_cfg["tensor_model_parallel_size"] > 1
+                    and megatron_cfg["sequence_parallel"],
+                )
+            return torch.tensor(0.0, device=token_logprobs.device), outputs
 
         return processor_fn_inner
 

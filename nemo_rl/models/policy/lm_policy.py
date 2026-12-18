@@ -247,9 +247,16 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         return futures
 
     def get_logprobs(
-        self, data: BatchedDataDict[GenerationDatumSpec], timer: Optional[Timer] = None
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        timer: Optional[Timer] = None,
+        segment_probe: Optional[dict[str, Any]] = None,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a data dict.
+
+        If segment_probe is provided (semantic loop onset detection, Megatron backend only), it is passed to every
+        worker and the result also holds "segment_similarity" and "segment_match", see
+        nemo_rl/algorithms/advantage_penalties/semantic_loop.py.
 
         Returns:
             a BatchedDataDict with key "logprobs" and shape [batch_size, sequence_length]. We use the convention that
@@ -288,6 +295,8 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 in_sharded_axes=["data_parallel"],
                 replicate_on_axes=["context_parallel", "tensor_parallel", "pipeline_parallel"],
                 output_is_replicated=["context_parallel", "tensor_parallel", "pipeline_parallel"],
+                # Only passed when set, so workers that do not know the argument are called as before
+                common_kwargs=None if segment_probe is None else {"segment_probe": segment_probe},
             )
         del sharded_data
         gc.collect()

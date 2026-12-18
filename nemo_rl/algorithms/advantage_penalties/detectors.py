@@ -304,38 +304,49 @@ def _detect_eos_token(results: list[dict], master_config: Mapping[str, Any]) -> 
 # ========================= N-Gram Repetition ========================= #
 
 
-def _n_gram_repetition_mask(token_ids: torch.Tensor, n_gram_size: int, repetition_threshold: int) -> torch.Tensor:
-    """Per-token overlap-count mask for repeated N-grams via rolling hash.
+def _n_gram_onset_mask(token_ids: torch.Tensor, n_gram_size: int, repetition_threshold: int) -> torch.Tensor:
+    """Mark every token covered by a repeat of an N-gram that occurs at least `repetition_threshold` times.
 
-    Each position holds how many N-gram windows, whose occurrence rank is at least `repetition_threshold`, cover it. The
-    first `repetition_threshold - 1` occurrences of each distinct N-gram are exempt.
+    The first occurrence of each N-gram is exempt; its second and later occurrences are marked, so the mask starts where
+    the looping text is first said again instead of at its `repetition_threshold`-th occurrence.
 
-    Uses a single-modulus polynomial hash (2^61 - 1) for O(T) counting.
+    Returns:
+        Bool tensor with one value per token.
     """
     _N_GRAM_HASH_BASE = 1_000_003
     _N_GRAM_HASH_MODULUS = (1 << 61) - 1
 
     token_id_list = token_ids.tolist()
     num_tokens = len(token_id_list)
-    repetition_mask = torch.zeros(num_tokens)
     if num_tokens < n_gram_size:
-        return repetition_mask
+        return torch.zeros(num_tokens, dtype=torch.bool)
     rolling_hash = 0
     for token_id in token_id_list[:n_gram_size]:
         rolling_hash = (rolling_hash * _N_GRAM_HASH_BASE + token_id) % _N_GRAM_HASH_MODULUS
     oldest_token_multiplier = pow(_N_GRAM_HASH_BASE, n_gram_size - 1, _N_GRAM_HASH_MODULUS)
-    occurrence_counts = {}
-    for window_end in range(n_gram_size - 1, num_tokens):
-        occurrence_counts[rolling_hash] = occurrence_counts.get(rolling_hash, 0) + 1
-        if occurrence_counts[rolling_hash] >= repetition_threshold:
-            repetition_mask[window_end - n_gram_size + 1 : window_end + 1] += 1.0
-        if window_end < num_tokens - 1:
-            rolling_hash = (
-                (rolling_hash - token_id_list[window_end - n_gram_size + 1] * oldest_token_multiplier)
-                * _N_GRAM_HASH_BASE
-                + token_id_list[window_end + 1]
-            ) % _N_GRAM_HASH_MODULUS
-    return repetition_mask
+    window_hashes = [rolling_hash]
+    for window_end in range(n_gram_size, num_tokens):
+        rolling_hash = (
+            (rolling_hash - token_id_list[window_end - n_gram_size] * oldest_token_multiplier) * _N_GRAM_HASH_BASE
+            + token_id_list[window_end]
+        ) % _N_GRAM_HASH_MODULUS
+        window_hashes.append(rolling_hash)
+    total_counts: dict[int, int] = {}
+    for window_hash in window_hashes:
+        total_counts[window_hash] = total_counts.get(window_hash, 0) + 1
+    occurrence_counts: dict[int, int] = {}
+    # +1 where a marked window starts and -1 right after it ends; the running sum is > 0 on covered tokens
+    window_edges = torch.zeros(num_tokens + 1)
+    first_marked_occurrence = min(2, repetition_threshold)
+    for window_start, window_hash in enumerate(window_hashes):
+        occurrence_counts[window_hash] = occurrence_counts.get(window_hash, 0) + 1
+        if (
+            total_counts[window_hash] >= repetition_threshold
+            and occurrence_counts[window_hash] >= first_marked_occurrence
+        ):
+            window_edges[window_start] += 1
+            window_edges[window_start + n_gram_size] -= 1
+    return window_edges.cumsum(0)[:num_tokens] > 0
 
 
 def _detect_n_gram_repetition(results: list[dict], advantage_penalty_cfg: Mapping[str, Any]) -> int:
@@ -349,10 +360,12 @@ def _detect_n_gram_repetition(results: list[dict], advantage_penalty_cfg: Mappin
         for msg in result["message_log"]:
             if msg["role"] != "assistant":
                 continue
-            repeat_mask = _n_gram_repetition_mask(msg["token_ids"], n_gram_size, n_gram_threshold)
-            msg["n_gram_repetition_mask"] = repeat_mask
-            if bool(repeat_mask.any()):
+            # The mask starts at the first repeat of every N-gram that reaches the threshold; it is only attached to
+            # messages that repeat.
+            onset_mask = _n_gram_onset_mask(msg["token_ids"], n_gram_size, n_gram_threshold)
+            if bool(onset_mask.any()):
                 sample_repeated = True
+                msg["loop_onset_mask"] = onset_mask
         if sample_repeated:
             count += 1
     return count
