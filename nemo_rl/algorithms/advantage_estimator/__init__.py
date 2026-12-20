@@ -76,11 +76,17 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
 }
 
 
-def create_advantage_estimator(master_config: Mapping[str, Any]) -> BaseAdvantageEstimator:
+def create_advantage_estimator(
+    advantage_estimator_config: Mapping[str, Any],
+    loss_config: Mapping[str, Any],
+    opd_cfg: Mapping[str, Any] | None = None,
+) -> BaseAdvantageEstimator:
     """Create and return an advantage estimator based on configuration.
 
     Args:
-        master_config: The master configuration dictionary.
+        advantage_estimator_config: The advantage estimator configuration (``grpo.advantage_estimator``).
+        loss_config: The loss function configuration (``loss_fn``).
+        opd_cfg: The on-policy distillation configuration (``on_policy_distillation``), only used by the OPD estimator.
 
     Returns:
         An advantage estimator instance.
@@ -88,15 +94,10 @@ def create_advantage_estimator(master_config: Mapping[str, Any]) -> BaseAdvantag
     Raises:
         ValueError: If the advantage estimator name is not recognized.
     """
-    grpo_config = master_config["grpo"]
-    loss_config = master_config["loss_fn"]
-
-    # Provide backward-compatible defaults when advantage_estimator is not in config.
-    advantage_estimator_config = grpo_config.get("advantage_estimator", "'advantage_estimator' not specified in config")
-
     advantage_estimator_name = advantage_estimator_config["name"]
     if advantage_estimator_name == "opd":
-        opd_cfg = master_config.get("on_policy_distillation", {})
+        if opd_cfg is None:
+            opd_cfg = {}
         opd_estimator_config = {
             "name": "opd",
             "opd_advantage_weight": opd_cfg.get("opd_advantage_weight", 1.0),

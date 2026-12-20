@@ -927,7 +927,11 @@ def grpo_train(
         )
 
     # Initialize advantage estimator and advantage penalties
-    advantage_estimator = create_advantage_estimator(master_config)
+    advantage_estimator = create_advantage_estimator(
+        master_config["grpo"]["advantage_estimator"],
+        master_config["loss_fn"],
+        master_config.get("on_policy_distillation", None),
+    )
     if hasattr(advantage_estimator, "load_state_dict"):
         advantage_estimator.load_state_dict(grpo_save_state)  # pyrefly: ignore[missing-attribute]
     advantage_penalties = create_advantage_penalties(grpo_config, cast(dict, master_config["loss_fn"]))

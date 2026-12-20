@@ -57,7 +57,7 @@ def _resolve_common_settings(
         normalizer = create_advantage_estimator(normalizer_config, loss_config)
     except Exception as e:
         raise ValueError(
-            f"Invalid advantage_penalty_normalizer {normalizer_config["name"]!r} for penalty {name!r}."
+            f"Invalid advantage_penalty_normalizer {normalizer_config} for penalty {name!r}."
         ) from e
 
     weight = abs(block.get("weight", cfg.get("default_weight", DEFAULT_ADVANTAGE_PENALTY_WEIGHT)))
