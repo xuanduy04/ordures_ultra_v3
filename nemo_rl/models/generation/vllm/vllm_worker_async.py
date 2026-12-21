@@ -1,15 +1,20 @@
 import asyncio
 import copy
+import functools
 import gc
+import os
+import resource
 import threading
 import time
+import traceback
 import uuid
-from typing import Any, AsyncGenerator, Optional, cast
+from typing import Any, AsyncGenerator, Callable, Optional, cast
 
 import ray
 import torch
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
@@ -23,6 +28,69 @@ from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec, GenerationOutputSpec, verify_right_padding
 from nemo_rl.models.generation.vllm.utils import format_prompt_for_vllm_generation
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
+from nemo_rl.utils.loop_watchdog import pop_max_loop_lag_s, start_loop_watchdog
+
+
+def _add_health_route(app: FastAPI, llm: Any) -> None:
+    """Add GET /health to the vLLM HTTP server.
+
+    The route answers without the tokenizer or the engine, so it tells whether the HTTP server and its event loop are
+    alive even while generations are queued. NemoGym probes it to tell a stuck server from a slow generation.
+
+    Args:
+        app: FastAPI app of the vLLM HTTP server.
+        llm: The vLLM AsyncLLM engine behind the server.
+    """
+
+    def _read(read: Callable[[], Any]) -> Any:
+        # A field that cannot be read is reported as null: the route must answer whatever state the engine is in
+        try:
+            return read()
+        except Exception:
+            return None
+
+    @app.get("/health")
+    async def health() -> JSONResponse:
+        engine_errored = _read(lambda: bool(llm.errored))
+        content = {
+            "status": "engine_errored" if engine_errored else "ok",
+            "pid": os.getpid(),
+            # Longest time the event loop was blocked since the previous call of this route
+            "max_loop_lag_s": _read(lambda: round(pop_max_loop_lag_s(), 1)),
+            "num_unfinished_requests": _read(lambda: llm.output_processor.get_num_unfinished_requests()),
+            "open_fds": _read(lambda: len(os.listdir("/proc/self/fd"))),
+            "fd_soft_limit": _read(lambda: resource.getrlimit(resource.RLIMIT_NOFILE)[0]),
+        }
+        return JSONResponse(content=content, status_code=503 if engine_errored else 200)
+
+
+def _report_http_server_exit(task: "asyncio.Task[None]", base_url: str, server: uvicorn.Server) -> None:
+    """Print why the vLLM HTTP server task ended, unless shutdown() asked it to exit.
+
+    Nothing awaits this task while the worker serves. Without this report, a server that dies leaves a listening socket
+    that accepts connections and never answers, with no trace of the error.
+
+    Args:
+        task: The finished server.serve() task.
+        base_url: Base URL the server was serving.
+        server: The uvicorn server run by the task.
+    """
+    if server.should_exit:
+        return
+
+    if task.cancelled():
+        reason = "its task was cancelled"
+    else:
+        exception = task.exception()
+        if exception is None:
+            reason = "serve() returned"
+        else:
+            reason = "".join(traceback.format_exception(exception)).rstrip()
+    print(
+        f"❌ vLLM HTTP server on {base_url} stopped while it should be serving; requests to it will hang or fail. "
+        f"Reason: {reason}",
+        flush=True,
+    )
 
 
 def _replace_prefix_tokens(
@@ -674,6 +742,7 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
         app = FastAPI()
 
         app = self._setup_vllm_openai_api_server(app)
+        _add_health_route(app, self.llm)
 
         ########################################
         # Server spinup
@@ -725,6 +794,13 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             thread = asyncio.create_task(server.serve(sockets=[reserved_sock]))
         else:
             thread = asyncio.create_task(server.serve())
+
+        # Leave a trace when the HTTP server dies, or when the event loop it shares with this actor stops running
+        thread.add_done_callback(functools.partial(_report_http_server_exit, base_url=base_url, server=server))
+        try:
+            start_loop_watchdog(f"vllm_http_server {base_url}")
+        except Exception as e:
+            print(f"⚠️ Could not start the event loop watchdog of the vLLM HTTP server: {e!r}", flush=True)
 
         return thread, base_url, server
 

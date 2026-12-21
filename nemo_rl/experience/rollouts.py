@@ -31,6 +31,10 @@ from nemo_rl.utils.timer import Timer
 
 TokenizerType = PreTrainedTokenizerBase
 
+# Longest wait for the next rollout of a NemoGym.run_rollouts stream. Must stay above the time after which NemoGym
+# aborts a stalled batch by itself (ROLLOUT_STALL_ABORT_AFTER_S in nemo_rl/environments/nemo_gym.py).
+NEMO_GYM_ROLLOUT_STREAM_TIMEOUT_S = 4500.0
+
 
 def generate_responses(
     policy_generation: GenerationInterface,
@@ -1101,7 +1105,22 @@ async def run_async_nemo_gym_rollout(
     groupidx_to_rowidx = defaultdict(list)
     with timer.time(f"{timer_prefix}/run_rollouts"):
         nemo_gym_environment = task_to_env["nemo_gym"]
-        for future in nemo_gym_environment.run_rollouts.remote(nemo_gym_rows, tokenizer, timer_prefix):
+        rollout_stream = nemo_gym_environment.run_rollouts.remote(nemo_gym_rows, tokenizer, timer_prefix)
+        while True:
+            # Iterating the stream directly would wait for the next rollout without any limit. NemoGym reports and
+            # aborts a stalled batch itself, so this only fires when the NemoGym actor stops yielding altogether
+            # (e.g. its event loop is blocked), and turns that into an error for the callers' retry logic.
+            ready, _ = ray.wait([rollout_stream], timeout=NEMO_GYM_ROLLOUT_STREAM_TIMEOUT_S, fetch_local=False)
+            if not ready:
+                raise RuntimeError(
+                    f"The NemoGym actor yielded no rollout for {NEMO_GYM_ROLLOUT_STREAM_TIMEOUT_S:.0f}s, although it "
+                    "aborts a stalled batch well before that: the actor itself is stuck. Look for the stack dumps of "
+                    "its event loop watchdog ('NemoGym actor') in the logs."
+                )
+            try:
+                future = next(rollout_stream)
+            except StopIteration:
+                break
             rowidx, result, timing_metrics = await future
 
             groupidx = rowidx // num_generations

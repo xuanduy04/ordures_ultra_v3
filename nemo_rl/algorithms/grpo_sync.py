@@ -1,4 +1,5 @@
 import asyncio
+import faulthandler
 import gc
 import json
 import os
@@ -59,6 +60,8 @@ from nemo_rl.utils.timer import TimeoutChecker, Timer
 # Retries of a failed SYNC GRPO generation batch, as in AsyncTrajectoryCollector._run_prompt_group_worker
 SYNC_ROLLOUT_MAX_RETRIES = 3
 SYNC_ROLLOUT_RETRY_DELAY_BASE_S = 1.0
+# SYNC GRPO dumps the driver's stacks when one training step takes this long, and again every time it elapses
+SYNC_STEP_STACK_DUMP_TIMEOUT_S = 3600
 
 
 def _aggregate_rollout_metrics(per_group_rollout_metrics: list[dict[str, Any]]) -> dict[str, Any]:
@@ -975,6 +978,9 @@ def grpo_train(
                 maybe_gpu_profile_step(policy, total_steps + 1)
                 if policy != policy_generation:
                     maybe_gpu_profile_step(policy_generation, total_steps + 1)
+                # Dump the driver's stacks if this step blocks for too long (e.g. in refit, rollouts or checkpointing),
+                # so that a hang shows where the driver waits. Every step re-arms the timer.
+                faulthandler.dump_traceback_later(SYNC_STEP_STACK_DUMP_TIMEOUT_S, repeat=True)
 
                 with timer.time("total_step_time"):
                     # Bring the generation workers up to date with the latest policy weights
@@ -1301,6 +1307,7 @@ def grpo_train(
             current_step = 0  # Reset step counter for new epoch
 
     finally:
+        faulthandler.cancel_dump_traceback_later()
         # Flushes the last checkpoint's background finalization on every exit, including the end of the last epoch
         try:
             checkpointer.shutdown()
