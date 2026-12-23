@@ -5,7 +5,7 @@ import threading as _threading
 import time
 from asyncio import create_task, gather, run as asyncio_run, sleep as asyncio_sleep
 from collections import Counter
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import ray
 import torch
@@ -30,6 +30,7 @@ from nemo_rl.utils.timer import ThreadSafeTimer
 TokenizerType = PreTrainedTokenizerBase
 _NG_TASK_INDEX_KEY = "_ng_task_index"
 _NEXT_NG_TASK_INDEX_KEY = "next_ng_task_index"
+_PENDING_PROMPTS_KEY = "pending_prompts"
 
 
 def stamp_ng_task_indices(batch: BatchedDataDict[DatumSpec], first_task_index: int) -> int:
@@ -54,6 +55,52 @@ def stamp_ng_task_indices(batch: BatchedDataDict[DatumSpec], first_task_index: i
         stamped_extra_env_info.append(stamped_row)
     batch["extra_env_info"] = stamped_extra_env_info
     return first_task_index + len(stamped_extra_env_info)
+
+
+def reconcile_resume_state(
+    replay_buffer_state: Optional[dict[str, Any]], rollouts_state: Optional[dict[str, Any]]
+) -> tuple[Optional[dict[str, Any]], Optional[BatchedDataDict[DatumSpec]]]:
+    """Make the saved replay buffer and the saved pending prompts disjoint, so that no prompt is trained twice.
+
+    The collector keeps running while a checkpoint is written, and its state is saved before the replay buffer. A prompt
+    can therefore be in both files: a pending prompt whose group was buffered in between keeps the group, and a group
+    whose prompt was only assigned after the collector state was saved is dropped (its prompt is generated again).
+
+    Args:
+        replay_buffer_state: Output of ReplayBuffer.state_dict, None if the checkpoint has none.
+        rollouts_state: Second output of AsyncTrajectoryCollector.get_checkpoint_state, None if the checkpoint has none.
+
+    Returns:
+        The replay buffer state to restore and the prompts to generate before the dataloader continues (None for none).
+        Checkpoints written before pending prompts were saved return their replay buffer state unchanged.
+    """
+    if rollouts_state is None or _PENDING_PROMPTS_KEY not in rollouts_state:
+        return replay_buffer_state, None
+
+    buffered_task_indices: set[int] = set()
+    if replay_buffer_state is not None:
+        next_ng_task_index = rollouts_state[_NEXT_NG_TASK_INDEX_KEY]
+        task_indices = [
+            trajectory[_NG_TASK_INDEX_KEY] if _NG_TASK_INDEX_KEY in trajectory else None
+            for trajectory in replay_buffer_state["trajectories"]
+        ]
+        kept = [i for i, task_index in enumerate(task_indices) if task_index is None or task_index < next_ng_task_index]
+        per_group_keys = ("trajectories", "trajectory_versions", "target_weight_versions")
+        replay_buffer_state = {
+            **replay_buffer_state,
+            **{key: [replay_buffer_state[key][i] for i in kept] for key in per_group_keys},
+        }
+        buffered_task_indices = {task_indices[i] for i in kept if task_indices[i] is not None}
+
+    pending_prompts = rollouts_state[_PENDING_PROMPTS_KEY]
+    if pending_prompts is None:
+        return replay_buffer_state, None
+    missing_rows = [
+        i
+        for i, row in enumerate(pending_prompts["extra_env_info"])
+        if _NG_TASK_INDEX_KEY not in row or row[_NG_TASK_INDEX_KEY] not in buffered_task_indices
+    ]
+    return replay_buffer_state, pending_prompts.select_indices(missing_rows) if missing_rows else None
 
 
 @ray.remote  # pragma: no cover
@@ -531,6 +578,7 @@ class AsyncTrajectoryCollector:
         start_step: int = 0,
         on_policy_distillation_cfg=None,
         next_ng_task_index: int = 0,
+        pending_prompts: Optional[BatchedDataDict[DatumSpec]] = None,
     ):
         self.policy_generation = policy_generation
         self.tokenizer = tokenizer
@@ -601,6 +649,12 @@ class AsyncTrajectoryCollector:
         # Timer for efficiency metrics
         self._efficiency_timer = ThreadSafeTimer(context={"worker": "collector"})
         self._next_ng_task_index = next_ng_task_index
+
+        # Every prompt taken from the dataloader is in exactly one of these until its group is buffered, so that a
+        # checkpoint can save the prompts that the dataloader state already counts as used
+        self._prompt_lock: _threading.Lock = _threading.Lock()
+        self._unassigned_prompts: Optional[BatchedDataDict[DatumSpec]] = pending_prompts
+        self._inflight_prompts: dict[int, BatchedDataDict[DatumSpec]] = {}  # keyed by the batch's first task index
 
     def _calculate_target_weights(self, generation_weight_version: int) -> list[int]:
         """Calculate target weight versions for given generation weight version.
@@ -816,11 +870,37 @@ class AsyncTrajectoryCollector:
                 self._fatal_error_message = message
         print(f"❌ FATAL in trajectory collection, training stops at its next health check: {message}", flush=True)
 
+    def _fill_unassigned_prompts(self) -> bool:
+        """Take batches from the dataloader until the unassigned prompts are enough for one training step.
+
+        Returns:
+            False if the dataloader is exhausted and no unassigned prompt is left.
+        """
+        num_prompts_per_step = int(self.master_config["grpo"]["num_prompts_per_step"])
+        while True:
+            # The lock spans the dataloader step, so that a checkpoint never sees a batch the dataloader state counts as
+            # used but the unassigned prompts do not hold yet
+            with self._prompt_lock:
+                unassigned = self._unassigned_prompts
+                if unassigned is not None and unassigned.size >= num_prompts_per_step:
+                    return True
+                batch = next(self._dataloader_iterator, None)
+                if batch is None:
+                    return unassigned is not None
+                self._unassigned_prompts = (
+                    batch if unassigned is None else BatchedDataDict.from_batches([unassigned, batch])
+                )
+
     def _collection_loop(self):
         """Run the collection loop in background thread."""
         dataloader_exhausted = False
         try:
-            for batch in self.dataloader:
+            self._dataloader_iterator = iter(self.dataloader)
+            while self.running:
+                if not self._fill_unassigned_prompts():
+                    # for-loop completed without break → dataloader iterator exhausted
+                    dataloader_exhausted = True
+                    break
                 if not self.running:
                     break
 
@@ -874,10 +954,7 @@ class AsyncTrajectoryCollector:
                 if not self.running:
                     break
 
-                self._process_batch(batch)
-            else:
-                # for-loop completed without break → dataloader iterator exhausted
-                dataloader_exhausted = True
+                self._process_batch()
 
         except Exception as e:
             print(f"❌ Error in trajectory collection: {e}")
@@ -902,13 +979,14 @@ class AsyncTrajectoryCollector:
             else:
                 print("🛑 Trajectory collection stopped")
 
-    def _process_batch(self, batch: BatchedDataDict[DatumSpec]) -> None:
-        """Process a single batch and generate for one target weight."""
+    def _process_batch(self) -> None:
+        """Generate unassigned prompts for one target weight; prompts that are not needed stay unassigned."""
         target_weight: Optional[int] = None
         try:
             generation_weight_version = self.current_weight_version
             num_generations = self.master_config["grpo"]["num_generations_per_prompt"]
-            num_prompts_in_batch = batch.size
+            # Only this thread changes the unassigned prompts, and _fill_unassigned_prompts left at least one
+            num_unassigned_prompts = cast(BatchedDataDict, self._unassigned_prompts).size
             num_prompts_per_step = int(self.master_config["grpo"]["num_prompts_per_step"])
 
             # Get the next target weight that needs generation
@@ -924,7 +1002,7 @@ class AsyncTrajectoryCollector:
             )
 
             # Limit generation to what's needed (for gap-filling scenarios)
-            num_prompts_to_generate = min(num_prompts_in_batch, trajectories_needed)
+            num_prompts_to_generate = min(num_unassigned_prompts, trajectories_needed)
 
             if num_prompts_to_generate == 0:
                 print(f"🔄 Target {target_weight} already has enough trajectories, skipping")
@@ -932,10 +1010,10 @@ class AsyncTrajectoryCollector:
                     self._generating_targets.discard(target_weight)
                 return
 
-            if num_prompts_to_generate < num_prompts_in_batch:
+            if num_prompts_to_generate < num_prompts_per_step:
                 print(
                     f"🎯 Gap-filling for target weight {target_weight}: "
-                    f"generating {num_prompts_to_generate}/{num_prompts_in_batch} prompts "
+                    f"generating {num_prompts_to_generate}/{num_prompts_per_step} prompts "
                     f"(need {trajectories_needed} more trajectories)"
                 )
             else:
@@ -958,8 +1036,17 @@ class AsyncTrajectoryCollector:
                 # After refit finishes if weight version has updated, reflect that in the new trajectories
                 generation_weight_version = self.current_weight_version
 
-            batch = batch.slice(0, num_prompts_to_generate)
-            self._next_ng_task_index = stamp_ng_task_indices(batch, self._next_ng_task_index)
+            with self._prompt_lock:
+                unassigned = cast(BatchedDataDict, self._unassigned_prompts)
+                batch = unassigned.slice(0, num_prompts_to_generate)
+                self._unassigned_prompts = (
+                    unassigned.slice(num_prompts_to_generate, unassigned.size)
+                    if num_prompts_to_generate < unassigned.size
+                    else None
+                )
+                first_task_index = self._next_ng_task_index
+                self._next_ng_task_index = stamp_ng_task_indices(batch, first_task_index)
+                self._inflight_prompts[first_task_index] = batch
             repeated_batch = batch.repeat_interleave(num_generations)
             prompt_idx = 0
 
@@ -972,6 +1059,11 @@ class AsyncTrajectoryCollector:
                         repeated_batch, generation_weight_version, target_weight, prompt_idx, num_generations, group_num
                     )
                 )
+                # The worker returns when every group is buffered, when it gave up (fatal error) or when collection
+                # stops; in the last two cases the prompts stay pending
+                if self.running and self._fatal_error_message is None:
+                    with self._prompt_lock:
+                        del self._inflight_prompts[first_task_index]
 
             worker = _threading.Thread(target=_target, daemon=True)
             with self._threads_lock:
@@ -1094,15 +1186,24 @@ class AsyncTrajectoryCollector:
             print(f"⏳ Waiting for {pending_count} pending generation threads... ({elapsed:.1f}s elapsed)")
             time.sleep(5.0)
 
-    def get_dataloader_state(self) -> dict:
-        """Get the current dataloader state for checkpointing."""
-        if hasattr(self, "dataloader") and hasattr(self.dataloader, "state_dict"):
-            return self.dataloader.state_dict()
-        return {}
+    def get_checkpoint_state(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Get the dataloader state and the collector-side rollout state, taken at the same moment.
 
-    def get_rollouts_state(self) -> dict[str, int]:
-        """Get collector-side rollout state for checkpointing."""
-        return {_NEXT_NG_TASK_INDEX_KEY: self._next_ng_task_index}
+        Save the replay buffer after this call, never before: a group that is buffered in between is then in both
+        states, which reconcile_resume_state resolves. In the other order its prompt would be in neither.
+
+        Returns:
+            The dataloader state, and the rollout state: the next NeMo-Gym task index and the prompts that the
+            dataloader state counts as used but whose groups are not all buffered (None for none).
+        """
+        with self._prompt_lock:
+            pending = list(self._inflight_prompts.values())
+            if self._unassigned_prompts is not None:
+                pending.append(self._unassigned_prompts)
+            return self.dataloader.state_dict(), {
+                _NEXT_NG_TASK_INDEX_KEY: self._next_ng_task_index,
+                _PENDING_PROMPTS_KEY: BatchedDataDict.from_batches(pending) if pending else None,
+            }
 
     def get_efficiency_metrics(self) -> dict[str, float]:
         """Return accumulated efficiency metrics (sum of durations per category).
