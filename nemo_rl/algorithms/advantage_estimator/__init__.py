@@ -60,6 +60,11 @@ class AdvantageEstimatorConfig(TypedDict):
     # TMN-specific args
     use_reweight: NotRequired[bool]  # enable TMN-Reweight's difficulty reweighting (default: False)
 
+    # Test ablation flags (A2..A5)
+    use_history: NotRequired[bool]  # enable historical Kalman-RTS filtering (default: True; False -> A2 Test-Step)
+    use_cross_environment: NotRequired[bool]  # enable cross-environment covariance (default: True; False -> A3 Test-Diag)
+    use_drift: NotRequired[bool]  # enable latent policy-improvement drift state d (default: True; False -> A4 Test-NoDrift)
+
 
 ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "grpo": GRPOAdvantageEstimator,

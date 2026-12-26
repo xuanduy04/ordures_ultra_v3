@@ -29,7 +29,7 @@ class GRPOAdvantageEstimator(BaseAdvantageEstimator):
         self.normalize_rewards = estimator_config.get("normalize_rewards", True)
 
         # Per-environment
-        self._ignore_non_default("per_environment", False, "GRPO is innately prompt-level.")
+        self._ignore_non_default("per_environment", None, "GRPO is innately prompt-level.")
 
         # Name
         if not self.normalize_rewards:

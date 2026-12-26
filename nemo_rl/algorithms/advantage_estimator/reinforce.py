@@ -3,7 +3,12 @@ from __future__ import annotations
 import torch
 
 from nemo_rl.algorithms.advantage_estimator.base import BaseAdvantageEstimator
-from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt, calculate_batch_level_baseline, calculate_kl
+from nemo_rl.algorithms.utils import (
+    calculate_baseline_and_std_per_prompt,
+    calculate_batch_level_baseline,
+    calculate_kl,
+    calculate_leave_one_prompt_out_baseline,
+)
 
 
 class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
@@ -11,10 +16,17 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
     """REINFORCE++ advantage estimator with optional baseline subtraction and KL penalty in reward.
 
     Args:
-        minus_baseline: If True, subtract per-prompt mean baseline from rewards.
+        minus_baseline: If True, subtract a baseline from rewards (prompt-level by default, or batch/env-level when
+            ``batch_level_baseline`` is True).
+        use_leave_one_out_baseline (Optional, default False): If True, use leave-one-out baselines: RLOO for
+            prompt-level baselines, or JSPO's leave-one-prompt-out mean of prompt means for batch-level (and per-env
+            batch-level) baselines.
+        batch_level_baseline (Optional, default False): If True, compute a batch-level (or per-environment batch-level
+            when ``per_environment`` is True) baseline instead of a per-prompt baseline.
         normalize_rewards (Optional, default True): If False, skip the mean/std normalization (plain REINFORCE).
         use_kl_in_reward: If True, add KL penalty to reward instead of loss.
-        per_environment (Optional, default False): If True, normalize each environment (samples sharing an
+        per_environment (Optional, default False): If True, compute environment-level baselines (when
+            ``batch_level_baseline`` is True) and/or normalize each environment (samples sharing an
             ``agent_ref["name"]``) with its own mean and std instead of across the whole batch. An environment with
             no valid tokens gets zero advantages.
     """
@@ -88,18 +100,25 @@ class ReinforcePlusPlusAdvantageEstimator(BaseAdvantageEstimator):
                     if agent_refs is None:
                         raise ValueError("REINFORCE++'s env-level baseline requires `agent_refs`")
 
-                    env_names = [agent_ref["name"] for agent_ref in agent_refs]
-                    baseline = torch.empty_like(rewards)
-                    for env_name in set(env_names):
-                        in_env = torch.tensor([name == env_name for name in env_names], device=rewards.device)
-                        baseline[in_env] = calculate_batch_level_baseline(
-                            rewards, in_env, leave_one_out_baseline=self.use_leave_one_out_baseline
-                        )[in_env]
+                    if self.use_leave_one_out_baseline:
+                        env_of_name: dict[str, int] = {}
+                        env_ids = torch.tensor(
+                            [env_of_name.setdefault(agent_ref["name"], len(env_of_name)) for agent_ref in agent_refs],
+                            device=rewards.device,
+                        )
+                        baseline = calculate_leave_one_prompt_out_baseline(prompt_ids, rewards, env_ids=env_ids)
+                    else:
+                        env_names = [agent_ref["name"] for agent_ref in agent_refs]
+                        baseline = torch.empty_like(rewards)
+                        for env_name in set(env_names):
+                            in_env = torch.tensor([name == env_name for name in env_names], device=rewards.device)
+                            baseline[in_env] = calculate_batch_level_baseline(rewards, in_env)[in_env]
                 else:
                     # batch-level baseline
-                    baseline = calculate_batch_level_baseline(
-                        rewards, torch.ones_like(rewards), leave_one_out_baseline=self.use_leave_one_out_baseline
-                    )
+                    if self.use_leave_one_out_baseline:
+                        baseline = calculate_leave_one_prompt_out_baseline(prompt_ids, rewards)
+                    else:
+                        baseline = calculate_batch_level_baseline(rewards, torch.ones_like(rewards))
             else:
                 # prompt-level baseline
                 baseline, _ = calculate_baseline_and_std_per_prompt(

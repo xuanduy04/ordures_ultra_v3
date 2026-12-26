@@ -24,7 +24,7 @@ class RoleConditionedAdvantageEstimator(BaseAdvantageEstimator):
         # Baseline usage
         self._ignore_non_default("minus_baseline", True, "RAE without baseline is just 'REINFORCE (plain)'.")
         self._ignore_non_default("use_leave_one_out_baseline", False, "RAE with leave-one-out baseline is not defined.")
-        self._ignore_non_default("batch_level_baseline", False, "RAE's baseline already spans all batches.")
+        self._ignore_non_default("batch_level_baseline", True, "RAE's baseline already spans all batches.")
 
         # Normalization
         self._ignore_non_default("normalize_rewards", False, "RAE does not normalize rewards.")

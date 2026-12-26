@@ -32,7 +32,7 @@ class KalmanFilterAdvantageEstimator(BaseAdvantageEstimator):
         self._ignore_non_default("normalize_rewards", True, "KRPO without reward normalization is not defined.")
 
         # Per-environment
-        self._ignore_non_default("per_environment", False, "KRPO is innately prompt-level.")
+        self._ignore_non_default("per_environment", None, "KRPO is innately prompt-level.")
 
     def compute_advantage(self, prompt_ids, rewards, mask, **kwargs):
         """Compute KRPO advantages.

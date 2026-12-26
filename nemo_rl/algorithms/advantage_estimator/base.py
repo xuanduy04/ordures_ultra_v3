@@ -34,6 +34,9 @@ class BaseAdvantageEstimator(ABC):
         """
         ...
 
-    def _ignore_non_default(self, key: str, default: bool, reason: str):
-        if bool(self.estimator_config.get(key, default)) != default:
-            print(f"[WARNING] Ignoring {key}={not default}. {reason}")
+    def _ignore_non_default(self, key: str, default: bool | None, reason: str):
+        if not self.estimator_config or key not in self.estimator_config:
+            return
+        value = bool(self.estimator_config[key])
+        if default is None or value != default:
+            print(f"[WARNING] Ignoring {key}={value}. {reason}")

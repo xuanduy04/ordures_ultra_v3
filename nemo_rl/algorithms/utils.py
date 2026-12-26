@@ -169,7 +169,7 @@ def calculate_trivial_comparison_mask(
 
 
 def calculate_batch_level_baseline(
-    rewards: torch.Tensor, valid_mask: torch.Tensor, leave_one_out_baseline: bool = True
+    rewards: torch.Tensor, valid_mask: torch.Tensor, leave_one_out_baseline: bool = False
 ) -> torch.Tensor:
     """Function to compute a single baseline for the whole batch.
 
@@ -200,6 +200,54 @@ def calculate_batch_level_baseline(
         baseline = (valid_rewards.sum() / num_valid).expand_as(rewards)
 
     return baseline
+
+
+def calculate_leave_one_prompt_out_baseline(
+    prompts: torch.Tensor, rewards: torch.Tensor, env_ids: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Compute JSPO-style leave-one-prompt-out target baseline (mean of the other prompts' mean rewards).
+
+    Args:
+        prompts: Tensor (b, ...) identifying which prompt each sample belongs to. May be on any device.
+        rewards: Tensor (b,) of float-valued rewards. May be on any device.
+        env_ids: Optional integer tensor (b,) of environment indices in ``0 .. num_envs - 1``. When provided, each
+            prompt is compared only against the other prompts in the same environment.
+
+    Returns:
+        Tensor (b,) of baselines on the same device as 'rewards'. Prompts with no other prompt in their comparison set
+        receive their own reward as baseline so their unshrunk advantage evaluates to zero.
+    """
+    if rewards.numel() == 0 or prompts.numel() == 0:
+        return rewards.clone()
+
+    prompts_on_device = prompts.to(rewards.device)
+    if env_ids is None:
+        env_ids_on_device = torch.zeros(len(rewards), dtype=torch.long, device=rewards.device)
+        prompt_keys = prompts_on_device
+        num_envs = 1
+    else:
+        env_ids_on_device = env_ids.to(device=rewards.device, dtype=torch.long)
+        flat_prompts = prompts_on_device.reshape(len(rewards), -1)
+        if not flat_prompts.is_floating_point():
+            flat_prompts = flat_prompts.to(dtype=torch.long)
+        prompt_keys = torch.cat([env_ids_on_device.to(dtype=flat_prompts.dtype).unsqueeze(-1), flat_prompts], dim=1)
+        num_envs = int(env_ids_on_device.max().item()) + 1
+
+    unique_prompts, group_ids = torch.unique(prompt_keys, dim=0, return_inverse=True)
+    num_prompts = len(unique_prompts)
+    if num_prompts <= 1:
+        return rewards.clone()
+
+    zeros_per_group = rewards.new_zeros(num_prompts)
+    m = zeros_per_group.index_add(0, group_ids, torch.ones_like(rewards))
+    mu = zeros_per_group.index_add(0, group_ids, rewards) / m
+
+    group_env = group_ids.new_zeros(num_prompts).scatter(0, group_ids, env_ids_on_device)
+    zeros_per_env = rewards.new_zeros(num_envs)
+    env_prompt_counts = zeros_per_env.index_add(0, group_env, torch.ones_like(mu))[group_env]
+    others = (env_prompt_counts - 1).clamp(min=1)
+    mu_bar = (zeros_per_env.index_add(0, group_env, mu)[group_env] - mu) / others
+    return torch.where((env_prompt_counts <= 1)[group_ids], rewards, mu_bar[group_ids])
 
 
 def surpress_user_warnings(f):  # type: ignore

@@ -38,7 +38,7 @@ class EmpiricalBayesAdvantageEstimator(BaseAdvantageEstimator):
             "use_leave_one_out_baseline", False, "EBPO with leave-one-out baseline is not defined."
         )
         self._ignore_non_default(
-            "batch_level_baseline", False, "EBPO already shrinks toward the mean reward of the training history."
+            "batch_level_baseline", None, "EBPO already shrinks toward the mean reward of the training history."
         )
 
         # Normalization
