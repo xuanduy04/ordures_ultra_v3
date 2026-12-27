@@ -695,7 +695,10 @@ class TestAdvantageEstimator(BaseAdvantageEstimator):
 
         # Step 2: Three-stage closed-form multi-level baseline synthesis (Section 3.2)
         min_hist_step_for_prior = 3 if self.use_drift else 2
+        theta_prior_used_np: np.ndarray | None = None
+        P_pred_diag_np: np.ndarray | None = None
         P_cross_np: np.ndarray | None = None
+        gamma_mat_np: np.ndarray | None = None
         if (
             not self.use_history
             or t < min_hist_step_for_prior
@@ -708,13 +711,16 @@ class TestAdvantageEstimator(BaseAdvantageEstimator):
         else:
             theta_pred_np = np.asarray(self._theta_pred, dtype=np.float64)
             P_pred_np = np.asarray(self._P_pred, dtype=np.float64)
+            theta_prior_used_np = theta_pred_np.copy()
+            P_pred_diag_np = np.maximum(0.0, np.diag(P_pred_np))
             theta_cross_np = np.empty(E, dtype=np.float64)
             P_cross_np = np.empty(E, dtype=np.float64)
+            gamma_mat_np = np.zeros((E, E), dtype=np.float64)
 
             # Stage 1: Cross-environment historical prior fusion (or per-env prior when cross-env coupling is disabled)
             if not self.use_cross_environment or E == 1:
                 theta_cross_np[:] = theta_pred_np
-                P_cross_np[:] = np.maximum(0.0, np.diag(P_pred_np))
+                P_cross_np[:] = P_pred_diag_np
             else:
                 for e in range(E):
                     other = [idx for idx in range(E) if idx != e]
@@ -722,6 +728,7 @@ class TestAdvantageEstimator(BaseAdvantageEstimator):
                     M_other = 0.5 * (M_other + M_other.T)
                     p_cross = P_pred_np[other, e]
                     gamma = _solve_sym(M_other, p_cross)
+                    gamma_mat_np[e, other] = gamma
                     theta_cross_np[e] = theta_pred_np[e] + float(np.dot(gamma, y_t[other] - theta_pred_np[other]))
                     P_cross_np[e] = max(0.0, float(P_pred_np[e, e] - np.dot(p_cross, gamma)))
 
@@ -810,7 +817,7 @@ class TestAdvantageEstimator(BaseAdvantageEstimator):
                     self._theta_pred = [float(x) for x in theta_next_np]
                     self._P_pred = [[float(x) for x in row] for row in P_next_np]
 
-        # Record diagnostic telemetry (Section 5.2)
+        # Record diagnostic telemetry (Section 5.3a-c)
         metrics: dict[str, float] = {
             "hira/step": float(m),
             "hira/em_passes": float(em_passes),
@@ -820,26 +827,42 @@ class TestAdvantageEstimator(BaseAdvantageEstimator):
             in_env_prompt = prompt_env == e
             lam_env = lam[in_env_sample]
             frontier_env = active_frontier[in_env_sample]
+            unanimous_env = ~frontier_env
 
             metrics[f"hira/lambda_mean/{env_name}"] = float(lam_env.mean().item())
             metrics[f"hira/lambda_frontier_mean/{env_name}"] = (
                 float(lam_env[frontier_env].mean().item()) if bool(frontier_env.any()) else 0.0
             )
-            metrics[f"hira/saturated_frac/{env_name}"] = float((~frontier_env).to(torch.float64).mean().item())
+            metrics[f"hira/lambda_unanimous_mean/{env_name}"] = (
+                float(lam_env[unanimous_env].mean().item()) if bool(unanimous_env.any()) else 0.0
+            )
+            metrics[f"hira/saturated_frac/{env_name}"] = float(unanimous_env.to(torch.float64).mean().item())
             metrics[f"hira/v_hat_mean/{env_name}"] = float(v_hat_loo[in_env_sample].mean().item())
             metrics[f"hira/tau2_mean/{env_name}"] = float(tau2_loo[in_env_prompt].mean().item())
             metrics[f"hira/R_hat/{env_name}"] = float(R_hat_t[e])
             metrics[f"hira/R_loo_mean/{env_name}"] = float(R_env_loo[in_env_prompt].mean().item())
             metrics[f"hira/kappa_mean/{env_name}"] = float(kappa_prompt[in_env_prompt].mean().item())
             metrics[f"hira/P_anchor_mean/{env_name}"] = float(P_anchor_prompt[in_env_prompt].mean().item())
+            if P_pred_diag_np is not None:
+                metrics[f"hira/P_pred_diag/{env_name}"] = float(P_pred_diag_np[e])
             if P_cross_np is not None:
                 metrics[f"hira/P_cross/{env_name}"] = float(P_cross_np[e])
+            if theta_prior_used_np is not None:
+                metrics[f"hira/theta_prior/{env_name}"] = float(theta_prior_used_np[e])
             if self._theta_pred is not None:
                 metrics[f"hira/theta_pred/{env_name}"] = float(self._theta_pred[e])
             if drift_np is not None:
                 metrics[f"hira/drift/{env_name}"] = float(drift_np[e])
             if Q_hat_np is not None:
                 metrics[f"hira/Q_diag/{env_name}"] = float(Q_hat_np[e, e])
+
+        if gamma_mat_np is not None and E >= 2:
+            for e_target in range(E):
+                for e_source in range(E):
+                    if e_target != e_source:
+                        metrics[
+                            f"hira/gamma/{self._env_names[e_target]}__from__{self._env_names[e_source]}"
+                        ] = float(gamma_mat_np[e_target, e_source])
 
         if Q_hat_np is not None and E >= 2:
             for e1 in range(E):

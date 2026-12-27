@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 
 from nemo_rl.algorithms.advantage_estimator.base import BaseAdvantageEstimator
-from nemo_rl.algorithms.utils import calculate_leave_one_prompt_out_baseline
+from nemo_rl.algorithms.utils import calculate_leave_one_prompt_out_baseline, calculate_trivial_comparison_mask
 
 
 class JamesSteinAdvantageEstimator(BaseAdvantageEstimator):
@@ -101,14 +101,38 @@ class JamesSteinAdvantageEstimator(BaseAdvantageEstimator):
 
         lam = v_bar / (v_bar + s_bar + 1e-6)
         baseline = (1 - lam) * (total[group_ids] - rewards) / (m[group_ids] - 1) + lam * batch_baseline
+
+        loo_unanimous = calculate_trivial_comparison_mask(
+            prompt_keys.reshape(len(rewards), -1),
+            rewards,
+            torch.ones_like(rewards),
+            leave_one_out_baseline=True,
+        )
+        frontier = ~loo_unanimous
         stats = {"lambda_mean": lam, "v_bar_mean": v_bar, "s_bar_mean": s_bar}
         if self.per_environment:
-            self.last_metrics = {
-                f"jspo/{key}/{name}": value[env_ids == env].mean().item()
-                for key, value in stats.items()
-                for name, env in env_of_name.items()
-            }
+            metrics: dict[str, float] = {}
+            for name, env in env_of_name.items():
+                in_env = env_ids == env
+                lam_env = lam[in_env]
+                front_env = frontier[in_env]
+                unan_env = loo_unanimous[in_env]
+                for key, value in stats.items():
+                    metrics[f"jspo/{key}/{name}"] = value[in_env].mean().item()
+                metrics[f"jspo/lambda_frontier_mean/{name}"] = (
+                    lam_env[front_env].mean().item() if bool(front_env.any()) else 0.0
+                )
+                metrics[f"jspo/lambda_unanimous_mean/{name}"] = (
+                    lam_env[unan_env].mean().item() if bool(unan_env.any()) else 0.0
+                )
+                metrics[f"jspo/saturated_frac/{name}"] = unan_env.float().mean().item()
+            self.last_metrics = metrics
         else:
-            self.last_metrics = {f"jspo/{key}": value.mean().item() for key, value in stats.items()}
+            self.last_metrics = {
+                **{f"jspo/{key}": value.mean().item() for key, value in stats.items()},
+                "jspo/lambda_frontier_mean": lam[frontier].mean().item() if bool(frontier.any()) else 0.0,
+                "jspo/lambda_unanimous_mean": lam[loo_unanimous].mean().item() if bool(loo_unanimous.any()) else 0.0,
+                "jspo/saturated_frac": loo_unanimous.float().mean().item(),
+            }
 
         return (rewards - baseline).unsqueeze(-1).expand(mask.shape)

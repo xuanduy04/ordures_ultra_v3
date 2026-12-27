@@ -1,11 +1,17 @@
+import atexit
+from collections import deque
 import glob
+import io
 import json
 import logging
 import os
 import re
+import socket
 import subprocess
+import tempfile
 import threading
 import time
+import weakref
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Mapping, NotRequired, Optional, TypedDict
 
@@ -23,7 +29,11 @@ from rich.box import ROUNDED
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
-from torch.utils.tensorboard import SummaryWriter
+from tensorboard.compat.proto import event_pb2
+from tensorboard.summary.writer.event_file_writer import _global_uid
+from tensorboard.summary.writer.record_writer import RecordWriter
+from torch.utils.tensorboard._utils import figure_to_image
+from torch.utils.tensorboard.summary import histogram_raw, hparams, image, scalar
 
 from nemo_rl.data.interfaces import LLMMessageLogType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -105,29 +115,379 @@ class LoggerInterface(ABC):
         """Log a matplotlib figure."""
         pass
 
+    def flush(self) -> None:
+        """Flush any buffered telemetry to backing storage."""
+        return
+
+    def close(self) -> None:
+        """Flush and release resources held by the logger backend."""
+        return
+
+
+def _serialize_events_to_tfrecords(events: list[event_pb2.Event]) -> bytes:
+    """Serialize Event protocol buffers into framed TensorBoard TFRecord bytes in memory."""
+    buf = io.BytesIO()
+    rec_writer = RecordWriter(buf)
+    for event in events:
+        rec_writer.write(event.SerializeToString())
+    return buf.getvalue()
+
+
+def _make_tfevents_header_bytes() -> bytes:
+    """Build the standard initial brain.Event:2 TFRecord header for a new .tfevents segment."""
+    header_event = event_pb2.Event(
+        wall_time=time.time(),
+        file_version="brain.Event:2",
+        source_metadata=event_pb2.SourceMetadata(writer="tensorboard.summary.writer.event_file_writer"),
+    )
+    return _serialize_events_to_tfrecords([header_event])
+
+
+def _revalidate_and_makedirs(target_dir: str) -> None:
+    """Revalidate ancestor directory caches on shared/FUSE mounts and ensure target_dir exists."""
+    abs_dir = os.path.abspath(target_dir)
+    ancestors: list[str] = []
+    cur = abs_dir
+    while True:
+        ancestors.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    # Walk down the nearest 4 directory levels (e.g. EXP_DIR -> logs -> exp_xxx -> tensorboard)
+    # to force kernel VFS/NFS/FUSE dcache revalidation before mkdir.
+    for anc in reversed(ancestors[:4]):
+        try:
+            os.listdir(anc)
+        except OSError:
+            pass
+    os.makedirs(abs_dir, exist_ok=True)
+
+
+def _compute_sibling_recovery_dir(primary_dir: str) -> Optional[str]:
+    """Compute a sibling recovery directory outside a potentially wedged exp_{xxx} dentry."""
+    abs_primary = os.path.abspath(primary_dir)
+    ts = int(time.time())
+
+    # Standard layout: <EXP_DIR>/logs/exp_XXX/tensorboard (or .../tensorboard/<hparams_ts>)
+    parent = os.path.dirname(abs_primary)
+    base = os.path.basename(abs_primary)
+    if base == "tensorboard":
+        exp_name = os.path.basename(parent)
+        logs_root = os.path.dirname(parent)
+        if logs_root and logs_root != parent:
+            return os.path.join(logs_root, f"{exp_name}_recovered_{ts}", "tensorboard")
+
+    grandparent = os.path.dirname(parent)
+    if os.path.basename(parent) == "tensorboard" and grandparent and grandparent != parent:
+        exp_name = os.path.basename(grandparent)
+        logs_root = os.path.dirname(grandparent)
+        if logs_root and logs_root != grandparent:
+            return os.path.join(logs_root, f"{exp_name}_recovered_{ts}", "tensorboard", base)
+
+    if parent and parent != abs_primary:
+        return os.path.join(parent, f"{base}_recovered_{ts}")
+    return None
+
+
+class _ResilientEventFileWriter:
+    """Persistent-FD, self-healing TFRecord writer for TensorBoard Event protos.
+
+    Avoids both EventFileWriter._AsyncWriterThread (which permanently latches its first exception and terminates)
+    and tensorboard's tensorflow_stub GFile (which re-opens the .tfevents file with mode 'ab' on every metric).
+    """
+
+    DEFAULT_MAX_PENDING_BYTES = 64 * 1024 * 1024  # 64 MB (~2,500 full GRPO steps of TFRecords)
+    DEFAULT_RETRY_DELAYS_S: tuple[float, ...] = (0.05, 0.2, 0.5)
+
+    def __init__(
+        self,
+        log_dir: str,
+        filename_suffix: str = "",
+        *,
+        max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
+        retry_delays_s: tuple[float, ...] = DEFAULT_RETRY_DELAYS_S,
+        register_atexit: bool = True,
+    ) -> None:
+        self._primary_log_dir = str(log_dir)
+        self._active_log_dir = self._primary_log_dir
+        self._filename_suffix = filename_suffix
+        self._max_pending_bytes = max_pending_bytes
+        self._retry_delays_s = retry_delays_s
+        self._owner_pid = os.getpid()
+        self._lock = threading.Lock()
+        self._fh: Optional[io.BufferedWriter] = None
+        self._current_file_path: Optional[str] = None
+        self._pending_chunks: deque[bytes] = deque()
+        self._pending_bytes = 0
+        self._closed = False
+        self._had_failure_since_last_success = False
+
+        with self._lock:
+            try:
+                self._open_new_segment_locked(self._active_log_dir)
+            except OSError as e:
+                self._had_failure_since_last_success = True
+                print(
+                    f"Warning: Initial TensorBoard event file open at '{self._active_log_dir}' failed ({e}); "
+                    "will retry automatically on subsequent metric writes."
+                )
+
+        if register_atexit:
+            self_ref = weakref.ref(self)
+
+            def _atexit_close() -> None:
+                writer = self_ref()
+                if writer is not None:
+                    writer.close()
+
+            atexit.register(_atexit_close)
+
+    @property
+    def active_log_dir(self) -> str:
+        return self._active_log_dir
+
+    def get_logdir(self) -> str:
+        return self._active_log_dir
+
+    def _discard_handle_locked(self) -> None:
+        fh = self._fh
+        self._fh = None
+        self._current_file_path = None
+        if fh is not None and os.getpid() == self._owner_pid:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def _open_new_segment_locked(self, target_dir: str) -> None:
+        self._discard_handle_locked()
+        _revalidate_and_makedirs(target_dir)
+        file_path = (
+            os.path.join(
+                target_dir,
+                f"events.out.tfevents.{int(time.time()):010d}.{socket.gethostname()}.{os.getpid()}.{_global_uid.get()}",
+            )
+            + self._filename_suffix
+        )
+        raw_fh = io.open(file_path, "wb", buffering=262144)
+        try:
+            raw_fh.write(_make_tfevents_header_bytes())
+            raw_fh.flush()
+        except Exception:
+            try:
+                raw_fh.close()
+            except OSError:
+                pass
+            raise
+        self._fh = raw_fh
+        self._current_file_path = file_path
+        self._active_log_dir = target_dir
+
+    def _enqueue_pending_locked(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        # If a single chunk exceeds max_pending_bytes, keep at least that chunk if possible, else drop oldest first.
+        while self._pending_chunks and (self._pending_bytes + len(chunk) > self._max_pending_bytes):
+            dropped = self._pending_chunks.popleft()
+            self._pending_bytes -= len(dropped)
+            print(
+                f"Warning: TensorBoard in-memory fallback buffer exceeded {self._max_pending_bytes} bytes; "
+                f"dropped oldest {len(dropped)}-byte chunk."
+            )
+        self._pending_chunks.append(chunk)
+        self._pending_bytes += len(chunk)
+
+    def _write_all_pending_to_current_handle_locked(self) -> None:
+        assert self._fh is not None
+        while self._pending_chunks:
+            head = self._pending_chunks[0]
+            self._fh.write(head)
+            self._pending_chunks.popleft()
+            self._pending_bytes -= len(head)
+        self._fh.flush()
+
+    def _recover_and_drain_locked(self) -> Optional[OSError]:
+        """Attempt Tier 1 (recreate/reopen in active/primary dir) and Tier 2 (sibling dir fallback) to drain queue."""
+        last_err: Optional[OSError] = None
+
+        # Tier 1: Revalidate parent dcache, recreate target directory if vanished, and open a new .tfevents segment.
+        candidate_dirs: list[str] = [self._active_log_dir]
+        if self._primary_log_dir != self._active_log_dir:
+            candidate_dirs.insert(0, self._primary_log_dir)
+
+        for target_dir in candidate_dirs:
+            for attempt, delay_s in enumerate((0.0, *self._retry_delays_s)):
+                if attempt > 0 and delay_s > 0:
+                    time.sleep(delay_s)
+                try:
+                    self._open_new_segment_locked(target_dir)
+                    self._write_all_pending_to_current_handle_locked()
+                    return None
+                except OSError as e:
+                    last_err = e
+                    self._discard_handle_locked()
+
+        # Tier 2: Active/primary exp_{xxx} dentry may be wedged with EIO while parent logs/ is healthy.
+        sibling_dir = _compute_sibling_recovery_dir(self._primary_log_dir)
+        if sibling_dir is not None and sibling_dir != self._active_log_dir:
+            try:
+                self._open_new_segment_locked(sibling_dir)
+                self._write_all_pending_to_current_handle_locked()
+                print(
+                    f"Warning: Primary TensorBoard directory '{self._primary_log_dir}' failed ({last_err}); "
+                    f"recovered into sibling directory '{sibling_dir}'."
+                )
+                return None
+            except OSError as e:
+                last_err = e
+                self._discard_handle_locked()
+
+        return last_err
+
+    def write_events(self, events: list[event_pb2.Event]) -> None:
+        """Serialize events and write/flush them atomically with self-healing recovery on OSError."""
+        if not events or os.getpid() != self._owner_pid:
+            return
+
+        chunk = _serialize_events_to_tfrecords(events)
+        with self._lock:
+            if self._closed:
+                return
+
+            # Fast path: write directly when a healthy handle is open and no prior chunks are queued.
+            if self._fh is not None and not self._pending_chunks:
+                try:
+                    self._fh.write(chunk)
+                    self._fh.flush()
+                    if self._had_failure_since_last_success:
+                        print(f"[INFO] TensorBoard logging healthy at '{self._current_file_path}'.")
+                        self._had_failure_since_last_success = False
+                    return
+                except OSError:
+                    self._discard_handle_locked()
+
+            # Slow/recovery path: queue chunk and drain everything through Tier 1 / Tier 2 recovery.
+            queued_before = len(self._pending_chunks)
+            self._enqueue_pending_locked(chunk)
+            err = self._recover_and_drain_locked()
+            if err is None:
+                if self._had_failure_since_last_success or queued_before > 0:
+                    print(
+                        f"[INFO] TensorBoard writer recovered at '{self._current_file_path}' "
+                        f"(flushed {queued_before + 1} chunk(s))."
+                    )
+                self._had_failure_since_last_success = False
+            else:
+                self._had_failure_since_last_success = True
+                print(
+                    f"Warning: TensorBoard disk write failed ({err}); buffered {len(self._pending_chunks)} chunk(s) "
+                    f"({self._pending_bytes} bytes) in memory for retry."
+                )
+
+    def flush(self) -> None:
+        """Flush buffered events and attempt to drain any pending in-memory chunks."""
+        if os.getpid() != self._owner_pid:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._pending_chunks:
+                err = self._recover_and_drain_locked()
+                if err is None:
+                    self._had_failure_since_last_success = False
+                return
+            if self._fh is not None:
+                try:
+                    self._fh.flush()
+                except OSError:
+                    self._discard_handle_locked()
+
+    def _dump_emergency_tmp_locked(self) -> None:
+        """Last-resort dump of buffered TFRecord chunks to /tmp if shared storage remains dead at shutdown."""
+        if not self._pending_chunks:
+            return
+        try:
+            emergency_dir = tempfile.mkdtemp(prefix=f"tensorboard_emergency_pid{os.getpid()}_")
+            emergency_path = (
+                os.path.join(
+                    emergency_dir,
+                    f"events.out.tfevents.{int(time.time()):010d}.{socket.gethostname()}.{os.getpid()}.{_global_uid.get()}",
+                )
+                + self._filename_suffix
+            )
+            with io.open(emergency_path, "wb") as fh:
+                fh.write(_make_tfevents_header_bytes())
+                while self._pending_chunks:
+                    head = self._pending_chunks.popleft()
+                    self._pending_bytes -= len(head)
+                    fh.write(head)
+                fh.flush()
+            print(
+                f"Warning: Shared TensorBoard directory '{self._primary_log_dir}' remained unreachable at shutdown; "
+                f"saved complete emergency TensorBoard event file to '{emergency_path}'."
+            )
+        except Exception as e:
+            print(f"Warning: Failed to write emergency TensorBoard backup to /tmp: {e}")
+
+    def close(self) -> None:
+        """Flush any pending chunks (or dump to /tmp if mount is unreachable) and close the file handle."""
+        if os.getpid() != self._owner_pid:
+            # Never touch or flush the parent's BufferedWriter from a forked child process.
+            self._fh = None
+            self._closed = True
+            return
+
+        with self._lock:
+            if self._closed:
+                return
+            if self._pending_chunks:
+                err = self._recover_and_drain_locked()
+                if err is not None and self._pending_chunks:
+                    self._dump_emergency_tmp_locked()
+            if self._fh is not None:
+                try:
+                    self._fh.flush()
+                except OSError:
+                    pass
+                self._discard_handle_locked()
+            self._closed = True
+
 
 class TensorboardLogger(LoggerInterface):
     """Tensorboard logger backend."""
 
     def __init__(self, cfg: TensorboardConfig, log_dir: Optional[str] = None):
-        self.writer = SummaryWriter(log_dir=log_dir)
-        print(f"Initialized TensorboardLogger at {log_dir}")
+        resolved_log_dir = log_dir or (cfg.get("log_dir") if isinstance(cfg, Mapping) else None)
+        if not resolved_log_dir:
+            current_time = time.strftime("%b%d_%H-%M-%S")
+            resolved_log_dir = os.path.join("runs", f"{current_time}_{socket.gethostname()}")
+        self.log_dir = str(resolved_log_dir)
+        self._writer = _ResilientEventFileWriter(self.log_dir)
+        self.writer = self._writer
+        print(f"Initialized TensorboardLogger at {self.log_dir}")
 
     @staticmethod
-    def _coerce_to_scalar(value: Any) -> int | float | bool | str | None:
-        """Coerce a value to a Python scalar for TensorBoard logging.
+    def _coerce_to_scalar(value: Any) -> int | float | bool | None:
+        """Coerce a value to a numeric Python scalar for TensorBoard scalar logging.
 
-        Returns the coerced value, or None if it can't be converted to a scalar.
+        Returns the coerced value, or None if it cannot be converted to a numeric scalar.
         """
-        if isinstance(value, (int, float, bool, str)):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
             return value
         if isinstance(value, (np.floating, np.integer, np.bool_)):
             return value.item()
         if isinstance(value, np.ndarray) and (value.ndim == 0 or value.size == 1):
-            return value.item()
+            if np.issubdtype(value.dtype, np.number) or value.dtype == np.bool_:
+                return value.reshape(()).item()
+            return None
         if isinstance(value, torch.Tensor) and (value.ndim == 0 or value.numel() == 1):
-            return value.item()
-        # dict, list, multi-element arrays/tensors, or incompatible types
+            if value.is_complex():
+                return None
+            return value.detach().cpu().reshape(()).item()
+        # str, dict, list, complex, multi-element arrays/tensors, or incompatible types
         return None
 
     def log_metrics(
@@ -136,7 +496,7 @@ class TensorboardLogger(LoggerInterface):
         step: int,
         prefix: Optional[str] = "",
         step_metric: Optional[str] = None,  # ignored in TensorBoard
-        step_finished: bool = False,  # ignored in TensorBoard
+        step_finished: bool = False,
     ) -> None:
         """Log metrics to Tensorboard.
 
@@ -145,7 +505,12 @@ class TensorboardLogger(LoggerInterface):
             step: Global step value
             prefix: Optional prefix for metric names
             step_metric: Optional step metric name (ignored in TensorBoard)
+            step_finished: Whether this call completes the step's metric logging
         """
+        events: list[event_pb2.Event] = []
+        wall_time = time.time()
+        step_int = int(step)
+
         for name, value in metrics.items():
             if prefix:
                 name = f"{prefix}/{name}"
@@ -154,23 +519,30 @@ class TensorboardLogger(LoggerInterface):
                 key in value for key in ["min", "max", "num", "sum", "sum_squares", "bins", "counts"]
             ):
                 try:
-                    self.writer.add_histogram_raw(
+                    bins = [float(b) for b in value["bins"]]
+                    counts = [float(c) for c in value["counts"]]
+                    bucket_limits = [] if (not bins and not counts) else bins[1:]
+                    if len(bucket_limits) != len(counts):
+                        raise ValueError(
+                            f"len(bucket_limits) ({len(bucket_limits)}) != len(bucket_counts) ({len(counts)})"
+                        )
+                    summary_proto = histogram_raw(
                         name,
-                        min=value["min"],
-                        max=value["max"],
-                        num=value["num"],
-                        sum=value["sum"],
-                        sum_squares=value["sum_squares"],
-                        bucket_limits=value["bins"][1:],
-                        bucket_counts=value["counts"],
-                        global_step=step,
+                        min=float(value["min"]),
+                        max=float(value["max"]),
+                        num=int(value["num"]),
+                        sum=float(value["sum"]),
+                        sum_squares=float(value["sum_squares"]),
+                        bucket_limits=bucket_limits,
+                        bucket_counts=counts,
                     )
+                    events.append(event_pb2.Event(wall_time=wall_time, step=step_int, summary=summary_proto))
                 except Exception as e:
                     print(f"Warning: Failed to log histogram '{name}' to TensorBoard: {e}")
                 continue
 
-            scalar = self._coerce_to_scalar(value)
-            if scalar is None:
+            scalar_val = self._coerce_to_scalar(value)
+            if scalar_val is None:
                 print(
                     f"Warning: Skipping metric '{name}' for TensorBoard logging "
                     f"(unsupported type: {type(value).__name__})"
@@ -178,14 +550,31 @@ class TensorboardLogger(LoggerInterface):
                 continue
 
             try:
-                self.writer.add_scalar(name, scalar, step)
+                summary_proto = scalar(name, scalar_val)
+                events.append(event_pb2.Event(wall_time=wall_time, step=step_int, summary=summary_proto))
             except Exception as e:
                 print(f"Warning: Failed to log metric '{name}' to TensorBoard: {e}")
                 continue
 
+        if events:
+            self._writer.write_events(events)
+        elif step_finished:
+            self._writer.flush()
+
     def log_histogram(self, histogram: list[Any], step: int, name: str) -> None:
         """Log histogram metrics to Tensorboard."""
         return
+
+    @staticmethod
+    def _sanitize_hparam_value(value: Any) -> int | float | bool | str | None:
+        """Coerce flattened config leaf values into types accepted by TensorBoard HParams."""
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return value
+        if isinstance(value, (np.floating, np.integer, np.bool_)):
+            return value.item()
+        if isinstance(value, torch.Tensor) and value.numel() == 1 and not value.is_complex():
+            return value.detach().cpu().reshape(()).item()
+        return str(value)
 
     def log_hyperparams(self, params: Mapping[str, Any]) -> None:
         """Log hyperparameters to Tensorboard.
@@ -193,17 +582,54 @@ class TensorboardLogger(LoggerInterface):
         Args:
             params: Dictionary of hyperparameters to log
         """
-        # Flatten the params because add_hparams does not support nested dicts
-        self.writer.add_hparams(flatten_dict(params), {})
+        try:
+            flattened = {k: self._sanitize_hparam_value(v) for k, v in flatten_dict(params).items()}
+            exp, ssi, sei = hparams(flattened, {})
+            wall_time = time.time()
+            hp_events = [
+                event_pb2.Event(wall_time=wall_time, summary=exp),
+                event_pb2.Event(wall_time=wall_time, summary=ssi),
+                event_pb2.Event(wall_time=wall_time, summary=sei),
+            ]
+            hp_dir = os.path.join(self._writer.active_log_dir, str(wall_time))
+            hp_writer = _ResilientEventFileWriter(hp_dir, register_atexit=False)
+            try:
+                hp_writer.write_events(hp_events)
+            finally:
+                hp_writer.close()
+        except Exception as e:
+            print(f"Warning: Failed to log hyperparameters to TensorBoard: {e}")
 
     def log_plot(self, figure: plt.Figure, step: int, name: str) -> None:
         """Log a plot to Tensorboard.
 
         Args:
-            plot_data: Dictionary of plot data
+            figure: Matplotlib figure to log
             step: Global step value
+            name: Metric tag name for the figure
         """
-        self.writer.add_figure(name, figure, step)
+        try:
+            img_array = figure_to_image(figure, close=True)
+            summary_proto = image(name, img_array, dataformats="CHW")
+            event = event_pb2.Event(wall_time=time.time(), step=int(step), summary=summary_proto)
+            self._writer.write_events([event])
+        except Exception as e:
+            print(f"Warning: Failed to log plot '{name}' to TensorBoard: {e}")
+
+    def flush(self) -> None:
+        """Flush buffered TensorBoard events."""
+        self._writer.flush()
+
+    def close(self) -> None:
+        """Flush and close the TensorBoard event writer."""
+        self._writer.close()
+
+    def __del__(self) -> None:
+        """Ensure writer resources are released on garbage collection."""
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class WandbLogger(LoggerInterface):
@@ -822,13 +1248,16 @@ class MLflowLogger(LoggerInterface):
         """Log histogram metrics to MLflow."""
         return
 
-    def __del__(self) -> None:
-        """Clean up resources when the logger is destroyed."""
+    def close(self) -> None:
+        """End the active MLflow run."""
         try:
             mlflow.end_run()
         except Exception:
-            # Ignore errors during cleanup
             pass
+
+    def __del__(self) -> None:
+        """Clean up resources when the logger is destroyed."""
+        self.close()
 
 
 class Logger(LoggerInterface):
@@ -849,6 +1278,7 @@ class Logger(LoggerInterface):
         self.loggers: list[LoggerInterface] = []
         self.wandb_logger = None
         self.swanlab_logger = None
+        self._closed = False
 
         self.base_log_dir = cfg["log_dir"]
         os.makedirs(self.base_log_dir, exist_ok=True)
@@ -1062,10 +1492,39 @@ class Logger(LoggerInterface):
         for logger in self.loggers:
             logger.log_plot(figure, step, name)
 
+    def flush(self) -> None:
+        """Flush all enabled logger backends."""
+        for backend in self.loggers:
+            try:
+                backend.flush()
+            except Exception as e:
+                print(f"Warning: Error flushing logger backend {type(backend).__name__}: {e}")
+
+    def close(self) -> None:
+        """Stop background monitoring and flush/close all enabled logger backends."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+
+        if getattr(self, "gpu_monitor", None) is not None:
+            try:
+                self.gpu_monitor.stop()
+            except Exception as e:
+                print(f"Warning: Error stopping GPU monitor: {e}")
+            self.gpu_monitor = None
+
+        for backend in getattr(self, "loggers", []):
+            try:
+                backend.close()
+            except Exception as e:
+                print(f"Warning: Error closing logger backend {type(backend).__name__}: {e}")
+
     def __del__(self) -> None:
         """Clean up resources when the logger is destroyed."""
-        if self.gpu_monitor:
-            self.gpu_monitor.stop()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def flatten_dict(d: Mapping[str, Any], sep: str = ".") -> dict[str, Any]:
