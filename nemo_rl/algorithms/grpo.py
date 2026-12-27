@@ -2440,6 +2440,10 @@ def async_grpo_train(
             checkpointer.shutdown()
         except Exception as e:
             print(f"Error finalizing pending checkpoint: {e}")
+        try:
+            logger.close()
+        except Exception as e:
+            print(f"Error closing logger: {e}")
         # Clean up
         print("🛑 Stopping trajectory collection...")
         try:

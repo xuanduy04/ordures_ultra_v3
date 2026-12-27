@@ -1313,5 +1313,9 @@ def grpo_train(
             checkpointer.shutdown()
         except Exception as e:
             print(f"Error finalizing pending checkpoint: {e}")
+        try:
+            logger.close()
+        except Exception as e:
+            print(f"Error closing logger: {e}")
         _shutdown_workers(task_to_env, val_task_to_env, policy_generation, policy)
         print("SYNC GRPO training complete!")
