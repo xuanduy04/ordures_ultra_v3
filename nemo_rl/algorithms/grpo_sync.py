@@ -767,6 +767,7 @@ async def _collect_sync_rollout_groups(
     tokenizer: TokenizerType,
     task_to_env: dict[str, EnvironmentInterface],
     master_config: MasterConfig,
+    step: Optional[int] = None,
 ) -> list[tuple[BatchedDataDict[DatumSpec], dict[str, Any]]]:
     """Roll out one SYNC GRPO generation batch with NeMo-Gym and collect its prompt groups.
 
@@ -780,6 +781,7 @@ async def _collect_sync_rollout_groups(
         tokenizer: Tokenizer.
         task_to_env: Environments, including "nemo_gym".
         master_config: Master configuration.
+        step: 1-indexed training step number for rollout logging.
 
     Returns:
         One (batch, rollout metrics) pair per prompt group, in dataloader order (sorted by NeMo-Gym task index), with
@@ -802,6 +804,7 @@ async def _collect_sync_rollout_groups(
                 greedy=False,
                 master_config=master_config,
                 restore_input_order=True,
+                step=step,
             ):
                 rollout_metrics = dict(nemo_gym_rollout_result.rollout_metrics)
                 # Per-group wall-clock duration for long-tail diagnostics, as in the trajectory collector
@@ -1007,7 +1010,12 @@ def grpo_train(
                         print(f"▶ Generating responses for batch of size {generation_input_batch.size}...", flush=True)
                         rollout_groups = asyncio.run(
                             _collect_sync_rollout_groups(
-                                policy_generation, generation_input_batch, tokenizer, task_to_env, master_config
+                                policy_generation,
+                                generation_input_batch,
+                                tokenizer,
+                                task_to_env,
+                                master_config,
+                                step=total_steps + 1,
                             )
                         )
                         del generation_input_batch

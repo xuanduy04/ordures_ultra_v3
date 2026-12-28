@@ -268,7 +268,11 @@ Depending on your data shape, you may want to change these values."""
         self.rch = RolloutCollectionHelper()
 
     async def run_rollouts(
-        self, nemo_gym_examples: list[dict], tokenizer: PreTrainedTokenizerBase, timer_prefix: str
+        self,
+        nemo_gym_examples: list[dict],
+        tokenizer: PreTrainedTokenizerBase,
+        timer_prefix: str,
+        step: Optional[int] = None,
     ) -> AsyncGenerator[Tuple[dict, dict, Optional[dict]], None]:
         import sys
         from nemo_rl.utils.fastokens import maybe_patch_fastokens
@@ -294,7 +298,12 @@ Depending on your data shape, you may want to change these values."""
         for rollout_task in rollout_tasks:
             rollout_task.add_done_callback(finished_tasks.put_nowait)
         # Same progress bar as run_examples
-        progress_bar = tqdm(total=len(nemo_gym_examples), desc="Collecting rollouts", miniters=10, maxinterval=60)
+        progress_bar = tqdm(
+            total=len(nemo_gym_examples),
+            desc=f"Collecting rollouts of step {step}" if step is not None else "Collecting rollouts",
+            miniters=10,
+            maxinterval=60,
+        )
         batch_start_time = time.monotonic()
         progress = _RolloutProgress(
             num_rollouts=len(nemo_gym_examples), start_time=batch_start_time, last_finish_time=batch_start_time
@@ -361,9 +370,10 @@ Depending on your data shape, you may want to change these values."""
                 if num_results % 25 == 0:
                     # Only print top 5
                     top_left = counts_left.most_common(5)
-                    top_left_str = "\n".join(f"{i + 1}. {k}: {v}" for i, (k, v) in enumerate(top_left))
+                    top_left_str = "\n".join(f"\t{i + 1}. {k}: {v}" for i, (k, v) in enumerate(top_left))
+                    batch_label = f"step {step}'s rollout batch" if step is not None else "this rollout batch"
                     print(
-                        f"Top 5 NeMo Gym agent refs left in this rollout batch [BEGIN]:\n{top_left_str}\nTop 5 NeMo Gym agent refs [END].",
+                        f'\tTop {len(top_left)}/{len(counts_left)} NeMo Gym "agent_ref"s left in {batch_label}: [BEGIN]\n{top_left_str}\n\tTop {len(top_left)} NeMo Gym "agent_ref"s [END]',
                         file=sys.stderr,
                     )
         finally:

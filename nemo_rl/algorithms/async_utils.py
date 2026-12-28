@@ -1365,6 +1365,7 @@ class AsyncTrajectoryCollector:
                 greedy=False,
                 master_config=self.master_config,
                 group_num=group_num,
+                step=target_weight_version + 1,
             )
             async for nemo_gym_rollout_result in itr:
                 final_batch = nemo_gym_rollout_result.final_batch

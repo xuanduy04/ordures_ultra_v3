@@ -1051,6 +1051,7 @@ async def run_async_nemo_gym_rollout(
     group_num: Optional[int] = None,
     returns_entire_batch: bool = False,
     restore_input_order: bool = False,  # Sort the rows of each prompt group into input order (SYNC GRPO)
+    step: Optional[int] = None,
 ) -> AsyncGenerator[AsyncNemoGymRolloutResult, None]:
     """Run multi-turn rollouts with NeMo-Gym. Please refer to the `run_async_multi_turn_rollout` docs for more information on the parameters."""
     # We leverage the same `extra_env_info` key as `run_async_multi_turn_rollout`.
@@ -1105,7 +1106,7 @@ async def run_async_nemo_gym_rollout(
     groupidx_to_rowidx = defaultdict(list)
     with timer.time(f"{timer_prefix}/run_rollouts"):
         nemo_gym_environment = task_to_env["nemo_gym"]
-        rollout_stream = nemo_gym_environment.run_rollouts.remote(nemo_gym_rows, tokenizer, timer_prefix)
+        rollout_stream = nemo_gym_environment.run_rollouts.remote(nemo_gym_rows, tokenizer, timer_prefix, step=step)
         while True:
             # Iterating the stream directly would wait for the next rollout without any limit. NemoGym reports and
             # aborts a stalled batch itself, so this only fires when the NemoGym actor stops yielding altogether
