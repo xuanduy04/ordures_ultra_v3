@@ -35,6 +35,12 @@ from nemo_rl.algorithms.advantage_estimator.krpo import KalmanFilterAdvantageEst
 from nemo_rl.algorithms.advantage_estimator.opd import OPDAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.rae import RoleConditionedAdvantageEstimator
 from nemo_rl.algorithms.advantage_estimator.reinforce import ReinforcePlusPlusAdvantageEstimator
+from nemo_rl.algorithms.advantage_estimator.scale_fix import (
+    EmpiricalBayesScaleFixAdvantageEstimator,
+    GRPOScaleFixAdvantageEstimator,
+    JamesSteinScaleFixAdvantageEstimator,
+    ReinforcePlusPlusScaleFixAdvantageEstimator,
+)
 from nemo_rl.algorithms.advantage_estimator.test import TestAdvantageEstimator
 
 
@@ -79,6 +85,10 @@ ADVANTAGE_ESTIMATOR_MAPPING: dict[str, type[BaseAdvantageEstimator]] = {
     "empirical_bayes": EmpiricalBayesAdvantageEstimator,
     "rae": RoleConditionedAdvantageEstimator,
     "test": TestAdvantageEstimator,
+    "grpo_scale_fix": GRPOScaleFixAdvantageEstimator,
+    "reinforce++_scale_fix": ReinforcePlusPlusScaleFixAdvantageEstimator,
+    "jspo_scale_fix": JamesSteinScaleFixAdvantageEstimator,
+    "ebpo_scale_fix": EmpiricalBayesScaleFixAdvantageEstimator,
     # "opd": OPDAdvantageEstimator,  # OPD is removed from this dict due to it requiring unique configurations
 }
 
