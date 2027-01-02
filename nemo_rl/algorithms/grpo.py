@@ -1139,6 +1139,27 @@ def refit_policy_generation(
     _log_rss("refit/exit")
 
 
+def backfill_empty_generation_logprobs(message_logs: list[list[dict[str, Any]]], train_data: BatchedDataDict) -> None:
+    """Give the EOS token that stands in for an empty generation the policy's own logprob.
+
+    The empty-generation gate (_apply_empty_generation_gate in nemo_rl/experience/rollouts.py) has no logprob from the
+    generation engine and stores 0.0. Compared with the policy's real logprob, that placeholder looks like a large
+    generation/training mismatch: the sequence-level logprob error masking drops the sample, so its penalty never
+    reaches the gradient, and the importance weight of the token is wrong.
+
+    Args:
+        message_logs: Message logs of the batch.
+        train_data: Training data with "generation_logprobs" (updated in-place) and the real "prev_logprobs".
+    """
+    for row, message_log in enumerate(message_logs):
+        offset = 0
+        for message in message_log:
+            end = offset + len(message["token_ids"])
+            if "has_empty_generation" in message:
+                train_data["generation_logprobs"][row, offset:end] = train_data["prev_logprobs"][row, offset:end]
+            offset = end
+
+
 def compute_and_apply_seq_logprob_error_masking(
     train_data: BatchedDataDict, rewards: torch.Tensor, seq_logprob_error_threshold: Optional[float]
 ) -> dict:
@@ -1315,7 +1336,7 @@ def async_grpo_train(
             )
 
     # Import async utilities only when needed
-    from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector, ReplayBuffer
+    from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector, ReplayBuffer, reconcile_resume_state
 
     timer = Timer(context={"worker": "driver"})
     training_wall_start = time.perf_counter()
@@ -1413,12 +1434,19 @@ def async_grpo_train(
     last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
     replay_buffer_state = None
     rollouts_state = None
+    pending_prompts = None
     if last_checkpoint_path is not None:
+        rollouts_path = os.path.join(last_checkpoint_path, "rollouts.pt")
+        if os.path.exists(rollouts_path):
+            rollouts_state = torch.load(rollouts_path, weights_only=False)
+
         replay_buffer_path = os.path.join(last_checkpoint_path, "replay_buffer.pt")
         if os.path.exists(replay_buffer_path):
             print(f"📦 Restoring replay buffer from checkpoint: {replay_buffer_path}")
             try:
-                replay_buffer_state = torch.load(replay_buffer_path, weights_only=False)
+                replay_buffer_state, pending_prompts = reconcile_resume_state(
+                    torch.load(replay_buffer_path, weights_only=False), rollouts_state
+                )
                 ray.get(
                     replay_buffer.load_state_dict.remote(
                         replay_buffer_state, num_prompts_per_step=num_prompts_per_step, current_training_step=step
@@ -1433,10 +1461,9 @@ def async_grpo_train(
                 f"⚠️ No replay buffer checkpoint found at {replay_buffer_path}. "
                 "Starting with empty buffer (this is expected for older checkpoints)."
             )
-
-        rollouts_path = os.path.join(last_checkpoint_path, "rollouts.pt")
-        if os.path.exists(rollouts_path):
-            rollouts_state = torch.load(rollouts_path, weights_only=False)
+            _, pending_prompts = reconcile_resume_state(None, rollouts_state)
+        if pending_prompts is not None:
+            print(f"📦 Restored {pending_prompts.size} prompts that were pending when the checkpoint was saved")
 
     next_ng_task_index = int((rollouts_state or {}).get("next_ng_task_index", 0))
     if replay_buffer_state is not None:
@@ -1470,6 +1497,7 @@ def async_grpo_train(
         start_step=step,
         on_policy_distillation_cfg=dict(master_config.get("on_policy_distillation", {})),
         next_ng_task_index=next_ng_task_index,
+        pending_prompts=pending_prompts,
     )
 
     # Start trajectory collection in background
@@ -1976,6 +2004,7 @@ def async_grpo_train(
                     num_masked_seqs = 0
                     masked_correct_pct = 0.0
                 else:
+                    backfill_empty_generation_logprobs(repeated_batch["message_log"], train_data)
                     seq_error_result = compute_and_apply_seq_logprob_error_masking(
                         train_data=train_data, rewards=rewards, seq_logprob_error_threshold=seq_logprob_error_threshold
                     )
@@ -2261,9 +2290,13 @@ def async_grpo_train(
                             checkpointing_cfg=master_config["checkpointing"],
                         )
                         # Get dataloader state from trajectory collector
-                        actual_dataloader_state = ray.get(trajectory_collector.get_dataloader_state.remote())
+                        # The pending prompts come with it, before the replay buffer state (see get_checkpoint_state)
+                        actual_dataloader_state, rollouts_state = ray.get(
+                            trajectory_collector.get_checkpoint_state.remote()
+                        )
                         torch.save(actual_dataloader_state, os.path.join(checkpoint_path, "train_dataloader.pt"))
-                        del actual_dataloader_state
+                        torch.save(rollouts_state, os.path.join(checkpoint_path, "rollouts.pt"))
+                        del actual_dataloader_state, rollouts_state
                         gc.collect()
 
                         # Save replay buffer state for resumption
@@ -2272,11 +2305,6 @@ def async_grpo_train(
                         torch.save(replay_buffer_state, os.path.join(checkpoint_path, "replay_buffer.pt"))
                         print(f"✅ Saved replay buffer with {len(replay_buffer_state['trajectories'])} trajectories")
                         del replay_buffer_state
-                        gc.collect()
-
-                        rollouts_state = ray.get(trajectory_collector.get_rollouts_state.remote())
-                        torch.save(rollouts_state, os.path.join(checkpoint_path, "rollouts.pt"))
-                        del rollouts_state
                         gc.collect()
 
                         checkpointer.begin_finalization(checkpoint_path, wait_fn=policy.finalize_async_save)
